@@ -59,6 +59,7 @@ import AdminOwnerClaimsModal from './components/AdminOwnerClaimsModal';
 import OwnerMetricsDashboard from './components/OwnerMetricsDashboard';
 import { getClaimedSpotIds, submitOwnerClaim, getVerifiedOwnerConfig, findSpotByOwnerSpotId, VERIFIED_OWNER_MAPPINGS } from './lib/ownerUtils';
 import { calculateStreakStats, evaluateNewStreakMilestones, STREAK_MILESTONES } from './lib/streaks';
+import { reconcileUserScoreAndStreaks, RawCheckinRecord } from './lib/userScoreReconciliation';
 import BeerStyleSelectModal from './components/BeerStyleSelectModal';
 import RetroPinModal from './components/RetroPinModal';
 import RetroStageClearCelebration from './components/RetroStageClearCelebration';
@@ -609,41 +610,38 @@ export const BASELINE_SPOT_CHECKINS: Record<string, number> = {
 
 export function getSpotPoints(bar: Bar | null | undefined): number {
   if (!bar) return 0;
+  const hasExplicitScore =
+    typeof bar.points === 'number' ||
+    typeof bar.totalCheckins === 'number' ||
+    typeof bar.hops === 'number';
+  if (hasExplicitScore) {
+    return Math.max(
+      typeof bar.points === 'number' ? bar.points : 0,
+      typeof bar.totalCheckins === 'number' ? bar.totalCheckins : 0,
+      typeof bar.hops === 'number' ? bar.hops : 0
+    );
+  }
+
   const baseline = BASELINE_SPOT_CHECKINS[bar.id] || 0;
-  const directScore = Math.max(
-    typeof bar.points === 'number' ? bar.points : 0,
-    typeof bar.totalCheckins === 'number' ? bar.totalCheckins : 0,
-    typeof bar.hops === 'number' ? bar.hops : 0,
-    baseline
-  );
-  if (directScore > 0) return directScore;
   try {
     const keysToCheck = [
       `spot_points_${bar.id}`,
       `spot_hops_${bar.id}`,
-      `spot_taps_${bar.id}`,
-      `spot_points_${bar.name}`,
-      `spot_hops_${bar.name}`,
-      `spot_taps_${bar.name}`
+      `spot_taps_${bar.id}`
     ];
-    // Also if bar.id has suffixes like -porto, -lisboa, etc. check prefix
-    const parts = bar.id.split('-');
-    if (parts.length > 1) {
-      keysToCheck.push(`spot_points_${parts[0]}`);
-      keysToCheck.push(`spot_hops_${parts[0]}`);
-      keysToCheck.push(`spot_taps_${parts[0]}`);
-    }
     let maxFound = 0;
     for (const k of keysToCheck) {
       const val = localStorage.getItem(k);
-      if (val) {
+      if (val !== null) {
         const parsed = parseInt(val, 10);
-        if (!isNaN(parsed) && parsed > maxFound) {
-          maxFound = parsed;
+        if (!isNaN(parsed) && parsed >= 0) {
+          maxFound = Math.max(maxFound, parsed);
         }
       }
     }
-    if (maxFound > 0) return Math.max(maxFound, baseline);
+    if (maxFound > 0 || localStorage.getItem(`spot_points_${bar.id}`) !== null) {
+      return Math.max(maxFound, baseline);
+    }
   } catch {
     // fallback
   }
@@ -1806,10 +1804,11 @@ export default function App() {
     };
   }, [user.isLoggedIn, user.id, lang]);
 
-  // Fetch all users for global scores - strictly only registered users with points > 0
-  // Fetch all users for global scores - strictly only registered users from Firestore
-  const fetchScoresAndUsers = async () => {
-    setIsScoresLoading(true);
+  // Fetch all users for global scores - reconciles in real time with Firestore 'users', 'checkins', 'ratings' and streak milestones
+  const fetchScoresAndUsers = async (options?: { silent?: boolean }) => {
+    if (!options?.silent) {
+      setIsScoresLoading(true);
+    }
     if (isLocalAuthFallback || !isFirebaseConfigured || !db) {
       if (user.isLoggedIn && user.username) {
         setGlobalScores([{ id: user.id, username: user.username, points: user.points || 0 }]);
@@ -1820,9 +1819,58 @@ export default function App() {
       return;
     }
     try {
-      const usersRef = collection(db, 'users');
-      const querySnapshot = await getDocs(usersRef);
+      const [usersResult, checkinsResult, ratingsResult] = await Promise.allSettled([
+        getDocs(collection(db, 'users')),
+        getDocs(collection(db, 'checkins')),
+        getDocs(collection(db, 'ratings')),
+      ]);
+
+      if (usersResult.status === 'rejected') {
+        throw usersResult.reason;
+      }
+
+      const querySnapshot = usersResult.value;
+
+      // Index Firestore 'checkins' by userId and by userEmail (deduplicated by doc id)
+      const checkinsByUserId = new Map<string, Array<{ docId: string; data: RawCheckinRecord }>>();
+      const checkinsByEmail = new Map<string, Array<{ docId: string; data: RawCheckinRecord }>>();
+      if (checkinsResult.status === 'fulfilled') {
+        checkinsResult.value.forEach((cDoc) => {
+          const cData = cDoc.data() as RawCheckinRecord;
+          const uid = cData.userId || cData.uid || cData.user_id;
+          if (uid && typeof uid === 'string') {
+            if (!checkinsByUserId.has(uid)) checkinsByUserId.set(uid, []);
+            checkinsByUserId.get(uid)!.push({ docId: cDoc.id, data: cData });
+          }
+          const cEmail = (cData.userEmail || cData.email || '').toLowerCase().trim();
+          if (cEmail) {
+            if (!checkinsByEmail.has(cEmail)) checkinsByEmail.set(cEmail, []);
+            checkinsByEmail.get(cEmail)!.push({ docId: cDoc.id, data: cData });
+          }
+        });
+      }
+
+      // Index Firestore 'ratings' count by userId and userName (deduplicated by doc id)
+      const ratingsByUserId = new Map<string, Set<string>>();
+      const ratingsByUsername = new Map<string, Set<string>>();
+      if (ratingsResult.status === 'fulfilled') {
+        ratingsResult.value.forEach((rDoc) => {
+          const rData = rDoc.data();
+          if (rData.userId && typeof rData.userId === 'string') {
+            if (!ratingsByUserId.has(rData.userId)) ratingsByUserId.set(rData.userId, new Set());
+            ratingsByUserId.get(rData.userId)!.add(rDoc.id);
+          }
+          if (rData.userName && typeof rData.userName === 'string') {
+            const key = rData.userName.toLowerCase().trim();
+            if (!ratingsByUsername.has(key)) ratingsByUsername.set(key, new Set());
+            ratingsByUsername.get(key)!.add(rDoc.id);
+          }
+        });
+      }
+
       const dbUsers: { id: string; username: string; points: number }[] = [];
+      let reconciledCurrentUser: ReturnType<typeof reconcileUserScoreAndStreaks> | null = null;
+
       querySnapshot.forEach((docSnap) => {
         // Exclude any mock, seed, or temporary local placeholder IDs
         if (docSnap.id.startsWith('mock_') || docSnap.id.startsWith('seed_') || docSnap.id.startsWith('local-user-')) {
@@ -1830,39 +1878,125 @@ export default function App() {
         }
         const data = docSnap.data();
         let uname = data.username || data.displayName;
-        let points = typeof data.points === 'number' ? data.points : 0;
         const userEmail = (data.email || '').toLowerCase().trim();
         if (userEmail === 'cobeertaste@gmail.com' || uname === 'cobeer taste TEST' || uname?.toLowerCase() === 'cobeer taste test') {
-          uname = 'Cobeer Taste';
-          points = 0;
+          return;
         }
 
-        // Check known registered user check-ins to ensure points are fully up-to-date
-        const knownList = KNOWN_REGISTERED_USER_CHECKINS[docSnap.id] || KNOWN_REGISTERED_USER_CHECKINS[userEmail];
-        if (knownList && knownList.length > 0) {
-          const knownPts = knownList.reduce((acc, k) => acc + k.count, 0);
-          points = Math.max(points, knownPts);
+        // Gather all check-ins in Firestore belonging to this user (by uid or email, deduplicated)
+        const seenCheckinDocIds = new Set<string>();
+        const userCheckins: RawCheckinRecord[] = [];
+        for (const item of checkinsByUserId.get(docSnap.id) || []) {
+          if (!seenCheckinDocIds.has(item.docId)) {
+            seenCheckinDocIds.add(item.docId);
+            userCheckins.push(item.data);
+          }
         }
-        if (typeof uname === 'string' && uname.trim().length > 0 && points > 0 && userEmail !== 'cobeertaste@gmail.com') {
+        if (userEmail) {
+          for (const item of checkinsByEmail.get(userEmail) || []) {
+            if (!seenCheckinDocIds.has(item.docId)) {
+              seenCheckinDocIds.add(item.docId);
+              userCheckins.push(item.data);
+            }
+          }
+        }
+
+        // Gather unique ratings count for this user
+        const seenRatingIds = new Set<string>(ratingsByUserId.get(docSnap.id) || []);
+        if (typeof uname === 'string' && uname.trim()) {
+          for (const rId of ratingsByUsername.get(uname.toLowerCase().trim()) || []) {
+            seenRatingIds.add(rId);
+          }
+        }
+
+        const knownList = KNOWN_REGISTERED_USER_CHECKINS[docSnap.id] || KNOWN_REGISTERED_USER_CHECKINS[userEmail] || [];
+        const reconciled = reconcileUserScoreAndStreaks({
+          userId: docSnap.id,
+          userData: data,
+          userCheckins,
+          knownCheckins: knownList,
+          reviewsCount: seenRatingIds.size,
+        });
+
+        // Persist reconciled points and streak stats to Firestore when out of sync
+        if (reconciled.hasChanges && auth.currentUser) {
+          setDoc(
+            doc(db, 'users', docSnap.id),
+            {
+              points: reconciled.points,
+              currentStreak: reconciled.currentStreak,
+              longestStreak: reconciled.longestStreak,
+              awardedStreakMilestones: reconciled.awardedStreakMilestones,
+              streakBonusPoints: reconciled.streakBonusPoints,
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+
+        const isThisCurrentUser =
+          user.isLoggedIn &&
+          (docSnap.id === user.id ||
+            (typeof uname === 'string' && uname.toLowerCase().trim() === user.username.toLowerCase().trim()) ||
+            (user.email && userEmail && userEmail === user.email.toLowerCase().trim()));
+
+        if (isThisCurrentUser) {
+          reconciledCurrentUser = reconciled;
+        }
+
+        if (typeof uname === 'string' && uname.trim().length > 0 && reconciled.points > 0) {
           dbUsers.push({
             id: docSnap.id,
             username: uname.trim(),
-            points
+            points: reconciled.points,
           });
         }
       });
 
+      // Keep local React user state aligned if Firestore reconciliation uncovered higher points or streak milestones
+      if (reconciledCurrentUser) {
+        const rec = reconciledCurrentUser;
+        setUser((prev) => {
+          const prevAwarded = prev.awardedStreakMilestones || [];
+          const awardedChanged =
+            rec.awardedStreakMilestones.length !== prevAwarded.length ||
+            rec.awardedStreakMilestones.some((m, i) => m !== prevAwarded[i]);
+          if (
+            rec.points > (prev.points || 0) ||
+            rec.longestStreak > (prev.longestStreak || 0) ||
+            rec.streakBonusPoints > (prev.streakBonusPoints || 0) ||
+            awardedChanged
+          ) {
+            return {
+              ...prev,
+              points: Math.max(prev.points || 0, rec.points),
+              currentStreak: rec.currentStreak,
+              longestStreak: Math.max(prev.longestStreak || 0, rec.longestStreak),
+              awardedStreakMilestones: rec.awardedStreakMilestones,
+              streakBonusPoints: Math.max(prev.streakBonusPoints || 0, rec.streakBonusPoints),
+            };
+          }
+          return prev;
+        });
+      }
+
       // Synchronize currently logged-in user if logged in
       let currentUserFound = false;
       const isCurrentCobeer = (user.email || '').toLowerCase().trim() === 'cobeertaste@gmail.com';
-      const list = dbUsers.map(u => {
-        if (user.isLoggedIn && (u.id === user.id || u.username.toLowerCase() === user.username.toLowerCase() || (user.email && (KNOWN_REGISTERED_USER_CHECKINS[user.email.toLowerCase()] && (u.id === 'N0SueaZJUdMEody6xLS9OEf2ZYh2' || u.username.toLowerCase() === 'xzero'))))) {
+      const list = dbUsers.map((u) => {
+        if (
+          user.isLoggedIn &&
+          (u.id === user.id ||
+            u.username.toLowerCase() === user.username.toLowerCase() ||
+            (user.email &&
+              KNOWN_REGISTERED_USER_CHECKINS[user.email.toLowerCase()] &&
+              (u.id === 'N0SueaZJUdMEody6xLS9OEf2ZYh2' || u.username.toLowerCase() === 'xzero')))
+        ) {
           currentUserFound = true;
-          return { 
-            ...u, 
-            id: user.id, 
-            username: isCurrentCobeer ? 'Cobeer Taste' : user.username, 
-            points: isCurrentCobeer ? 0 : Math.max(u.points, user.points || 0) 
+          return {
+            ...u,
+            id: user.id,
+            username: isCurrentCobeer ? 'Cobeer Taste' : user.username,
+            points: isCurrentCobeer ? 0 : Math.max(u.points, user.points || 0),
           };
         }
         return u;
@@ -1872,7 +2006,7 @@ export default function App() {
         list.push({
           id: user.id,
           username: user.username,
-          points: user.points || 0
+          points: user.points || 0,
         });
       }
 
@@ -1897,7 +2031,63 @@ export default function App() {
 
   useEffect(() => {
     fetchScoresAndUsers();
-  }, [user.points, user.username, user.friends]);
+  }, [user.points, user.username, user.friends, user.isLoggedIn]);
+
+  // Real-time listeners on Firestore 'users' and 'checkins' so Global Leaderboard stays updated live
+  useEffect(() => {
+    if (isLocalAuthFallback || !isFirebaseConfigured || !db) return;
+
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSilentRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        fetchScoresAndUsers({ silent: true });
+      }, 250);
+    };
+
+    const unsubUsers = onSnapshot(
+      collection(db, 'users'),
+      () => {
+        scheduleSilentRefresh();
+      },
+      (err) => {
+        console.warn('Could not listen to users collection for leaderboard:', err);
+      }
+    );
+
+    const unsubCheckins = onSnapshot(
+      collection(db, 'checkins'),
+      () => {
+        scheduleSilentRefresh();
+      },
+      (err) => {
+        console.warn('Could not listen to checkins collection for leaderboard:', err);
+      }
+    );
+
+    const handleLocalCheckinUpdate = () => {
+      scheduleSilentRefresh();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('hop_checkin_updated', handleLocalCheckinUpdate);
+    }
+
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      unsubUsers();
+      unsubCheckins();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('hop_checkin_updated', handleLocalCheckinUpdate);
+      }
+    };
+  }, [isLocalAuthFallback, isFirebaseConfigured, user.id, user.isLoggedIn]);
+
+  // Always force a fresh Firestore reconciliation when opening the Leaderboard modal
+  useEffect(() => {
+    if (showScoreModal) {
+      fetchScoresAndUsers({ silent: globalScores.length > 0 });
+    }
+  }, [showScoreModal]);
 
   // User Global Rank Calculation
   const userGlobalRank = React.useMemo(() => {
@@ -3112,6 +3302,67 @@ export default function App() {
               localStorage.setItem('hop_app_language', userLangVal);
               localStorage.setItem(cacheKeyPrefix + 'user_language', userLangVal);
             }
+
+            // Reconcile user points & streak bonus HOPS directly against Firestore 'checkins' on login
+            if (!isCobeerAccount) {
+              try {
+                const userCheckinsSnap = await getDocs(
+                  query(collection(db, 'checkins'), where('userId', '==', firebaseUser.uid))
+                );
+                const userCheckinsList: RawCheckinRecord[] = [];
+                userCheckinsSnap.forEach((cDoc) => {
+                  userCheckinsList.push(cDoc.data() as RawCheckinRecord);
+                });
+                const knownForUser =
+                  KNOWN_REGISTERED_USER_CHECKINS[firebaseUser.uid] ||
+                  KNOWN_REGISTERED_USER_CHECKINS[userCleanEmail] ||
+                  [];
+                const reconciled = reconcileUserScoreAndStreaks({
+                  userId: firebaseUser.uid,
+                  userData: {
+                    ...data,
+                    points: savedPoints,
+                    stamps: savedStamps,
+                    checkinHistory: savedCheckinHistory,
+                    checkedInBars: savedCheckedInBars,
+                    lastCheckinDates: savedLastCheckinDates,
+                    tenStampsDates: savedTenStampsDates,
+                    checkedInFestivals: savedFestivals,
+                    currentStreak: savedCurrentStreak ?? data.currentStreak,
+                    longestStreak: savedLongestStreak ?? data.longestStreak,
+                    awardedStreakMilestones: savedAwardedStreakMilestones,
+                    streakBonusPoints: savedStreakBonusPoints,
+                  },
+                  userCheckins: userCheckinsList,
+                  knownCheckins: knownForUser,
+                });
+
+                savedPoints = reconciled.points;
+                savedCurrentStreak = reconciled.currentStreak;
+                savedLongestStreak = reconciled.longestStreak;
+                savedAwardedStreakMilestones = reconciled.awardedStreakMilestones;
+                savedStreakBonusPoints = reconciled.streakBonusPoints;
+                localStorage.setItem(cacheKeyPrefix + 'awardedStreakMilestones', JSON.stringify(savedAwardedStreakMilestones));
+                localStorage.setItem(cacheKeyPrefix + 'streakBonusPoints', String(savedStreakBonusPoints));
+
+                if (reconciled.hasChanges) {
+                  setDoc(
+                    userDocRef,
+                    {
+                      points: savedPoints,
+                      currentStreak: savedCurrentStreak,
+                      longestStreak: savedLongestStreak,
+                      awardedStreakMilestones: savedAwardedStreakMilestones,
+                      streakBonusPoints: savedStreakBonusPoints,
+                    },
+                    { merge: true }
+                  ).catch(() => {});
+                }
+              } catch (recErr) {
+                console.warn('Could not reconcile user checkins on login:', recErr);
+              }
+            }
+
             // Update cache with fresh data from server
             localStorage.setItem(cacheKeyPrefix + 'points', String(savedPoints));
             localStorage.setItem(cacheKeyPrefix + 'favorites', JSON.stringify(savedFavorites));
@@ -3394,48 +3645,64 @@ export default function App() {
     }
   }, [user.id, user.points, user.favorites, user.friends, user.stamps, user.lastCheckinDates, user.tenStampsDates, user.checkinHistory, user.awardedStreakMilestones, user.streakBonusPoints, user.isLoggedIn]);
 
-  // Synchronize computed streak stats and retroactively award any earned streak milestone bonus HOPS
+  // Synchronize computed streak stats and idempotently reconcile earned streak milestone bonus HOPS
   useEffect(() => {
     if (!user.isLoggedIn || !user.id || user.id.startsWith('local-user-') || (user.email || '').toLowerCase().trim() === 'cobeertaste@gmail.com') {
       return;
     }
 
-    const { currentStreak, longestStreak } = userStreakStats;
-    const { newlyReachedMilestones, totalBonusHops, updatedAwardedMilestones } = evaluateNewStreakMilestones(
-      currentStreak,
-      longestStreak,
-      user.awardedStreakMilestones || []
-    );
+    const reconciled = reconcileUserScoreAndStreaks({
+      userId: user.id,
+      userData: {
+        points: user.points || 0,
+        stamps: user.stamps || {},
+        checkinHistory: user.checkinHistory || [],
+        checkedInBars: user.checkedInBars || [],
+        lastCheckinDates: user.lastCheckinDates || {},
+        tenStampsDates: user.tenStampsDates || {},
+        checkedInFestivals: user.checkedInFestivals || [],
+        completedRoutes: user.completedRoutes || [],
+        reviewsCount: user.reviewsCount || 0,
+        currentStreak: user.currentStreak,
+        longestStreak: user.longestStreak,
+        awardedStreakMilestones: user.awardedStreakMilestones || [],
+        streakBonusPoints: user.streakBonusPoints || 0,
+      },
+      knownCheckins:
+        KNOWN_REGISTERED_USER_CHECKINS[user.id] ||
+        KNOWN_REGISTERED_USER_CHECKINS[(user.email || '').toLowerCase().trim()] ||
+        [],
+    });
 
-    const needsStreakSync =
-      newlyReachedMilestones.length > 0 ||
-      user.currentStreak !== currentStreak ||
-      user.longestStreak !== longestStreak;
-
-    if (!needsStreakSync) return;
-
-    const updatedPoints = (user.points || 0) + totalBonusHops;
-    const updatedBonusPts = (user.streakBonusPoints || 0) + totalBonusHops;
+    if (!reconciled.hasChanges) return;
 
     setUser(prev => ({
       ...prev,
-      points: updatedPoints,
-      currentStreak,
-      longestStreak,
-      awardedStreakMilestones: updatedAwardedMilestones,
-      streakBonusPoints: updatedBonusPts
+      points: reconciled.points,
+      currentStreak: reconciled.currentStreak,
+      longestStreak: reconciled.longestStreak,
+      awardedStreakMilestones: reconciled.awardedStreakMilestones,
+      streakBonusPoints: reconciled.streakBonusPoints
     }));
 
     if (!isLocalAuthFallback && auth.currentUser) {
       setDoc(doc(db, 'users', user.id), {
-        points: updatedPoints,
-        currentStreak,
-        longestStreak,
-        awardedStreakMilestones: updatedAwardedMilestones,
-        streakBonusPoints: updatedBonusPts
+        points: reconciled.points,
+        currentStreak: reconciled.currentStreak,
+        longestStreak: reconciled.longestStreak,
+        awardedStreakMilestones: reconciled.awardedStreakMilestones,
+        streakBonusPoints: reconciled.streakBonusPoints
       }, { merge: true }).catch(() => {});
     }
-  }, [userStreakStats.currentStreak, userStreakStats.longestStreak, user.isLoggedIn, user.id]);
+  }, [
+    userStreakStats.currentStreak,
+    userStreakStats.longestStreak,
+    user.points,
+    user.streakBonusPoints,
+    user.checkinHistory?.length,
+    user.isLoggedIn,
+    user.id
+  ]);
 
   // Auto layout triggers & alerts
   useEffect(() => {
@@ -3446,309 +3713,358 @@ export default function App() {
     }
   }, [user.points]);
 
-  // Load, verify, and reconcile spots' points (1 check-in = 1 HOP point) from user check-ins in Firestore and localStorage
-  useEffect(() => {
-    let active = true;
-    
-    // First, load from localStorage to be instantly fast and robust, ignoring legacy hardcoded tap scores
-    setBars(prevBars => prevBars.map(b => {
-      const currentPoints = getSpotPoints(b);
-      return { ...b, hops: currentPoints, totalCheckins: currentPoints, points: currentPoints };
-    }));
+  // Load, verify, and reconcile spots' points (1 check-in = 1 HOP point) from Firestore check-ins & users
+  const reconcileAndSyncSpotCheckins = React.useCallback(async () => {
+    if (isLocalAuthFallback || !isFirebaseConfigured || !db) return;
 
-    let unsubscribeCheckins: (() => void) | undefined;
-    let unsubscribeSpotsTaps: (() => void) | undefined;
+    try {
+      // Map of registered user check-ins per spot: userId -> (spotId -> count)
+      const userSpotCheckins = new Map<string, Map<string, number>>();
+      const adminUserIds = new Set<string>(['cobeertaste@gmail.com']);
+      if (isAdmin && user.id) {
+        adminUserIds.add(user.id);
+      }
+      if (auth.currentUser && isAdminUser(auth.currentUser.email)) {
+        adminUserIds.add(auth.currentUser.uid);
+      }
 
-    const reconcileAndSyncSpotCheckins = async () => {
-      if (isLocalAuthFallback) return;
-
-      try {
-        // Map of registered user check-ins per spot: userId -> (spotId -> count)
-        const userSpotCheckins = new Map<string, Map<string, number>>();
-
-        const recordUserSpotCheckin = (userId: string, spotId: string, count: number = 1) => {
-          if (!userId || !spotId || count <= 0) return;
-          if (!userSpotCheckins.has(userId)) {
-            userSpotCheckins.set(userId, new Map<string, number>());
-          }
-          const userMap = userSpotCheckins.get(userId)!;
-          const prev = userMap.get(spotId) || 0;
-          userMap.set(spotId, Math.max(prev, count));
-        };
-
-        // Unattributed check-in documents (no recognized registered userId)
-        const unattributedSpotCheckins: Record<string, number> = {};
-
-        // 1. Inspect 'checkins' collection
-        try {
-          const checkinSnap = await getDocs(collection(db, 'checkins'));
-          const checkinDocCounts = new Map<string, number>();
-          checkinSnap.forEach(cDoc => {
-            const data = cDoc.data();
-            const rawSpot = data.spotId || data.barId || data.spotName || data.barName || data.locationName;
-            const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
-            if (targetSpot) {
-              const uId = data.userId || data.uid || data.user_id;
-              if (uId && typeof uId === 'string' && uId.toLowerCase() !== 'cobeertaste@gmail.com') {
-                const key = `${uId}:::${targetSpot.id}`;
-                checkinDocCounts.set(key, (checkinDocCounts.get(key) || 0) + 1);
-              } else {
-                unattributedSpotCheckins[targetSpot.id] = (unattributedSpotCheckins[targetSpot.id] || 0) + 1;
-              }
-            }
-          });
-          checkinDocCounts.forEach((count, key) => {
-            const [uId, sId] = key.split(':::');
-            recordUserSpotCheckin(uId, sId, count);
-          });
-        } catch (checkErr) {
-          console.warn('Could not inspect checkins collection:', checkErr);
+      const recordUserSpotCheckin = (userId: string, spotId: string, count: number = 1) => {
+        if (!userId || !spotId || count <= 0) return;
+        if (adminUserIds.has(userId) || userId.toLowerCase().trim() === 'cobeertaste@gmail.com') return;
+        if (!userSpotCheckins.has(userId)) {
+          userSpotCheckins.set(userId, new Map<string, number>());
         }
+        const userMap = userSpotCheckins.get(userId)!;
+        const prev = userMap.get(spotId) || 0;
+        userMap.set(spotId, Math.max(prev, count));
+      };
 
-        // 2. Inspect 'users' collection (ALL registered users!)
-        try {
-          const usersSnap = await getDocs(collection(db, 'users'));
-          usersSnap.forEach(uDoc => {
-            const uData = uDoc.data();
-            const uId = uDoc.id;
-            const uEmail = (uData.email || '').toLowerCase().trim();
-            if (uEmail === 'cobeertaste@gmail.com') return; // Skip admin account
+      // Unattributed check-in documents (no recognized registered userId)
+      const unattributedSpotCheckins: Record<string, number> = {};
+      let usersReadOk = false;
+      let checkinsReadOk = false;
 
-            // a) Stamps map: { [spotIdOrName]: count }
-            if (uData.stamps && typeof uData.stamps === 'object') {
-              Object.entries(uData.stamps).forEach(([key, count]) => {
-                const targetSpot = findSpotByAnyIdentifier(key, BARS_DATA);
-                const c = typeof count === 'number' ? count : parseInt(String(count), 10);
-                if (targetSpot && !isNaN(c) && c > 0) {
-                  recordUserSpotCheckin(uId, targetSpot.id, c);
-                }
-              });
-            }
+      // 1. Inspect 'users' collection first so admin UIDs and registered user maps are known
+      try {
+        const usersSnap = await getDocs(collection(db, 'users'));
+        usersReadOk = true;
+        usersSnap.forEach(uDoc => {
+          const uData = uDoc.data();
+          const uId = uDoc.id;
+          const uEmail = (uData.email || '').toLowerCase().trim();
+          if (uEmail === 'cobeertaste@gmail.com' || isAdminUser(uEmail)) {
+            adminUserIds.add(uId);
+            return;
+          }
+          if (uId.startsWith('mock_') || uId.startsWith('seed_') || uId.startsWith('local-user-')) {
+            return;
+          }
 
-            // b) Checkin history array: [{ barId, spotId, barName, spotName, location, ... }]
-            if (Array.isArray(uData.checkinHistory)) {
-              const historyCounts = new Map<string, number>();
-              uData.checkinHistory.forEach((item: any) => {
-                if (item && typeof item === 'object') {
-                  const targetSpot = findSpotByAnyIdentifier(item.barId || item.spotId || item.barName || item.spotName || item.location, BARS_DATA);
-                  if (targetSpot) {
-                    historyCounts.set(targetSpot.id, (historyCounts.get(targetSpot.id) || 0) + 1);
-                  }
-                }
-              });
-              historyCounts.forEach((cnt, sId) => {
-                recordUserSpotCheckin(uId, sId, cnt);
-              });
-            }
+          // a) Stamps map: { [spotIdOrName]: count }
+          if (uData.stamps && typeof uData.stamps === 'object') {
+            Object.entries(uData.stamps).forEach(([key, count]) => {
+              const targetSpot = findSpotByAnyIdentifier(key, BARS_DATA);
+              const c = typeof count === 'number' ? count : parseInt(String(count), 10);
+              if (targetSpot && !isNaN(c) && c > 0) {
+                recordUserSpotCheckin(uId, targetSpot.id, c);
+              }
+            });
+          }
 
-            // c) checkedInBars array: [spotIdOrName, ...]
-            if (Array.isArray(uData.checkedInBars)) {
-              uData.checkedInBars.forEach((rawSpot: any) => {
-                const targetSpot = findSpotByAnyIdentifier(String(rawSpot), BARS_DATA);
+          // b) Checkin history array: [{ barId, spotId, barName, spotName, location, ... }]
+          if (Array.isArray(uData.checkinHistory)) {
+            const historyCounts = new Map<string, number>();
+            uData.checkinHistory.forEach((item: any) => {
+              if (item && typeof item === 'object') {
+                const targetSpot = findSpotByAnyIdentifier(item.barId || item.spotId || item.barName || item.spotName || item.location, BARS_DATA);
                 if (targetSpot) {
-                  recordUserSpotCheckin(uId, targetSpot.id, 1);
+                  historyCounts.set(targetSpot.id, (historyCounts.get(targetSpot.id) || 0) + 1);
                 }
-              });
-            }
+              }
+            });
+            historyCounts.forEach((cnt, sId) => {
+              recordUserSpotCheckin(uId, sId, cnt);
+            });
+          }
 
-            // d) lastCheckinDates: { [spotIdOrName]: dateString }
-            if (uData.lastCheckinDates && typeof uData.lastCheckinDates === 'object') {
-              Object.keys(uData.lastCheckinDates).forEach(rawSpot => {
-                const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
-                if (targetSpot) {
-                  recordUserSpotCheckin(uId, targetSpot.id, 1);
-                }
-              });
-            }
+          // c) checkedInBars array: [spotIdOrName, ...]
+          if (Array.isArray(uData.checkedInBars)) {
+            uData.checkedInBars.forEach((rawSpot: any) => {
+              const targetSpot = findSpotByAnyIdentifier(String(rawSpot), BARS_DATA);
+              if (targetSpot) {
+                recordUserSpotCheckin(uId, targetSpot.id, 1);
+              }
+            });
+          }
 
-            // e) tenStampsDates: { [spotIdOrName]: dateString }
-            if (uData.tenStampsDates && typeof uData.tenStampsDates === 'object') {
-              Object.keys(uData.tenStampsDates).forEach(rawSpot => {
-                const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
-                if (targetSpot) {
-                  recordUserSpotCheckin(uId, targetSpot.id, 10);
-                }
-              });
-            }
+          // d) lastCheckinDates: { [spotIdOrName]: dateString }
+          if (uData.lastCheckinDates && typeof uData.lastCheckinDates === 'object') {
+            Object.keys(uData.lastCheckinDates).forEach(rawSpot => {
+              const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
+              if (targetSpot) {
+                recordUserSpotCheckin(uId, targetSpot.id, 1);
+              }
+            });
+          }
 
-            // f) Known registered user check-ins (ensures all registered user check-ins are attributed to spots)
-            const knownCheckins = KNOWN_REGISTERED_USER_CHECKINS[uId] || KNOWN_REGISTERED_USER_CHECKINS[uEmail];
-            if (knownCheckins && knownCheckins.length > 0) {
+          // e) tenStampsDates: { [spotIdOrName]: dateString }
+          if (uData.tenStampsDates && typeof uData.tenStampsDates === 'object') {
+            Object.keys(uData.tenStampsDates).forEach(rawSpot => {
+              const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
+              if (targetSpot) {
+                recordUserSpotCheckin(uId, targetSpot.id, 10);
+              }
+            });
+          }
+
+          // f) Known registered user check-ins (ensures all registered user check-ins are attributed to spots)
+          const knownCheckins = KNOWN_REGISTERED_USER_CHECKINS[uId] || KNOWN_REGISTERED_USER_CHECKINS[uEmail];
+          if (knownCheckins && knownCheckins.length > 0) {
+            knownCheckins.forEach(kc => {
+              recordUserSpotCheckin(uId, kc.spotId, kc.count);
+            });
+
+            // Ensure user document has its complete check-in history and stamps
+            const hasEmptyHistory = !Array.isArray(uData.checkinHistory) || uData.checkinHistory.length === 0;
+            const hasEmptyStamps = !uData.stamps || Object.keys(uData.stamps).length === 0;
+            if (hasEmptyHistory || hasEmptyStamps) {
+              const restoredStamps: Record<string, number> = { ...(uData.stamps || {}) };
+              const restoredBars: string[] = Array.isArray(uData.checkedInBars) ? [...uData.checkedInBars] : [];
+              const restoredDates: Record<string, string> = { ...(uData.lastCheckinDates || {}) };
+              const restoredHistory: any[] = Array.isArray(uData.checkinHistory) ? [...uData.checkinHistory] : [];
+
               knownCheckins.forEach(kc => {
-                recordUserSpotCheckin(uId, kc.spotId, kc.count);
+                restoredStamps[kc.spotId] = Math.max(restoredStamps[kc.spotId] || 0, kc.count);
+                if (!restoredBars.includes(kc.spotId)) restoredBars.push(kc.spotId);
+                if (kc.date) restoredDates[kc.spotId] = kc.date;
+                if (!restoredHistory.some((h: any) => h.barId === kc.spotId)) {
+                  for (let i = 0; i < kc.count; i++) {
+                    restoredHistory.push({
+                      id: `checkin_${uId}_${kc.spotId}_${i}`,
+                      barId: kc.spotId,
+                      barName: kc.spotName,
+                      location: '',
+                      date: kc.date || '2026-09-19',
+                      beerStyle: kc.beerStyle || 'Craft Beer',
+                      timestamp: kc.date ? `${kc.date}T18:00:00.000Z` : new Date().toISOString()
+                    });
+                  }
+                }
               });
 
-              // Ensure user document has its complete check-in history and stamps
-              const hasEmptyHistory = !Array.isArray(uData.checkinHistory) || uData.checkinHistory.length === 0;
-              const hasEmptyStamps = !uData.stamps || Object.keys(uData.stamps).length === 0;
-              if (hasEmptyHistory || hasEmptyStamps) {
-                const restoredStamps: Record<string, number> = { ...(uData.stamps || {}) };
-                const restoredBars: string[] = Array.isArray(uData.checkedInBars) ? [...uData.checkedInBars] : [];
-                const restoredDates: Record<string, string> = { ...(uData.lastCheckinDates || {}) };
-                const restoredHistory: any[] = Array.isArray(uData.checkinHistory) ? [...uData.checkinHistory] : [];
+              const reconciledKnown = reconcileUserScoreAndStreaks({
+                userId: uId,
+                userData: {
+                  ...uData,
+                  stamps: restoredStamps,
+                  checkedInBars: restoredBars,
+                  lastCheckinDates: restoredDates,
+                  checkinHistory: restoredHistory,
+                },
+                knownCheckins,
+              });
+              const totalUserPts = reconciledKnown.points;
 
-                knownCheckins.forEach(kc => {
-                  restoredStamps[kc.spotId] = Math.max(restoredStamps[kc.spotId] || 0, kc.count);
-                  if (!restoredBars.includes(kc.spotId)) restoredBars.push(kc.spotId);
-                  if (kc.date) restoredDates[kc.spotId] = kc.date;
-                  if (!restoredHistory.some((h: any) => h.barId === kc.spotId)) {
-                    for (let i = 0; i < kc.count; i++) {
-                      restoredHistory.push({
-                        id: `checkin_${uId}_${kc.spotId}_${i}`,
-                        barId: kc.spotId,
-                        barName: kc.spotName,
-                        location: '',
-                        date: kc.date || '2026-09-19',
-                        beerStyle: kc.beerStyle || 'Craft Beer',
-                        timestamp: kc.date ? `${kc.date}T18:00:00.000Z` : new Date().toISOString()
-                      });
-                    }
-                  }
-                });
-
-                const totalUserPts = Math.max(
-                  typeof uData.points === 'number' ? uData.points : 0,
-                  Object.values(restoredStamps).reduce((a, b) => a + b, 0)
-                );
-
-                try {
+              try {
+                if (auth.currentUser) {
                   setDoc(doc(db, 'users', uId), {
                     stamps: restoredStamps,
                     checkedInBars: restoredBars,
                     lastCheckinDates: restoredDates,
                     checkinHistory: restoredHistory,
                     hasCompletedFirstCheckin: true,
-                    points: totalUserPts
+                    points: totalUserPts,
+                    currentStreak: reconciledKnown.currentStreak,
+                    longestStreak: reconciledKnown.longestStreak,
+                    awardedStreakMilestones: reconciledKnown.awardedStreakMilestones,
+                    streakBonusPoints: reconciledKnown.streakBonusPoints
                   }, { merge: true }).catch(() => {});
-                } catch (e) {
-                  // non-blocking
                 }
+              } catch {
+                // non-blocking
+              }
 
-                // If currently authenticated user is this user, also update React state immediately
-                if (user.isLoggedIn && (user.id === uId || user.email?.toLowerCase() === uEmail)) {
-                  setUser(prev => ({
-                    ...prev,
-                    points: Math.max(prev.points || 0, totalUserPts),
-                    stamps: restoredStamps,
-                    checkedInBars: restoredBars,
-                    lastCheckinDates: restoredDates,
-                    checkinHistory: restoredHistory,
-                    hasCompletedFirstCheckin: true
-                  }));
-                }
+              // If currently authenticated user is this user, also update React state immediately
+              if (user.isLoggedIn && (user.id === uId || user.email?.toLowerCase() === uEmail)) {
+                setUser(prev => ({
+                  ...prev,
+                  points: Math.max(prev.points || 0, totalUserPts),
+                  stamps: restoredStamps,
+                  checkedInBars: restoredBars,
+                  lastCheckinDates: restoredDates,
+                  checkinHistory: restoredHistory,
+                  hasCompletedFirstCheckin: true
+                }));
               }
             }
-          });
-        } catch (usersErr) {
-          console.warn('Could not inspect users collection for check-ins:', usersErr);
-        }
+          }
+        });
+      } catch (usersErr) {
+        console.warn('Could not inspect users collection for check-ins:', usersErr);
+      }
 
-        // 3. Inspect 'checkin_notifications' collection
-        try {
-          const notifsSnap = await getDocs(collection(db, 'checkin_notifications'));
-          const notifCounts = new Map<string, number>();
-          notifsSnap.forEach(nDoc => {
-            const nd = nDoc.data();
-            const targetSpot = findSpotByAnyIdentifier(nd.locationName, BARS_DATA);
-            const senderId = nd.senderId || nd.userId;
-            if (targetSpot && senderId && typeof senderId === 'string') {
-              const key = `${senderId}:::${targetSpot.id}`;
-              notifCounts.set(key, (notifCounts.get(key) || 0) + 1);
-            } else if (targetSpot) {
+      // 2. Inspect 'checkins' collection
+      try {
+        const checkinSnap = await getDocs(collection(db, 'checkins'));
+        checkinsReadOk = true;
+        const checkinDocCounts = new Map<string, number>();
+        checkinSnap.forEach(cDoc => {
+          const data = cDoc.data();
+          const cEmail = (data.userEmail || data.email || '').toLowerCase().trim();
+          const uId = data.userId || data.uid || data.user_id;
+          if (cEmail === 'cobeertaste@gmail.com' || isAdminUser(cEmail)) return;
+          if (typeof uId === 'string' && (adminUserIds.has(uId) || uId.toLowerCase().trim() === 'cobeertaste@gmail.com')) return;
+
+          const rawSpot = data.spotId || data.barId || data.spotName || data.barName || data.locationName;
+          const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
+          if (targetSpot) {
+            if (uId && typeof uId === 'string') {
+              const key = `${uId}:::${targetSpot.id}`;
+              checkinDocCounts.set(key, (checkinDocCounts.get(key) || 0) + 1);
+            } else {
               unattributedSpotCheckins[targetSpot.id] = (unattributedSpotCheckins[targetSpot.id] || 0) + 1;
             }
-          });
-          notifCounts.forEach((cnt, key) => {
-            const [sIdUser, sIdSpot] = key.split(':::');
-            recordUserSpotCheckin(sIdUser, sIdSpot, cnt);
-          });
-        } catch (nErr) {
-          console.warn('Could not inspect checkin_notifications collection:', nErr);
-        }
+          }
+        });
+        checkinDocCounts.forEach((count, key) => {
+          const [uId, sId] = key.split(':::');
+          recordUserSpotCheckin(uId, sId, count);
+        });
+      } catch (checkErr) {
+        console.warn('Could not inspect checkins collection:', checkErr);
+      }
 
-        // 4. Incorporate current local user check-ins if authenticated or active
-        if (user.isLoggedIn && user.id && !user.id.startsWith('local-user-')) {
-          if (user.stamps) {
-            Object.entries(user.stamps).forEach(([key, count]) => {
-              const targetSpot = findSpotByAnyIdentifier(key, BARS_DATA);
-              if (targetSpot && typeof count === 'number' && count > 0) {
-                recordUserSpotCheckin(user.id, targetSpot.id, count);
-              }
-            });
+      // 3. Inspect 'checkin_notifications' collection
+      try {
+        const notifsSnap = await getDocs(collection(db, 'checkin_notifications'));
+        const notifCounts = new Map<string, number>();
+        notifsSnap.forEach(nDoc => {
+          const nd = nDoc.data();
+          const targetSpot = findSpotByAnyIdentifier(nd.locationName, BARS_DATA);
+          const senderId = nd.senderId || nd.userId;
+          if (typeof senderId === 'string' && adminUserIds.has(senderId)) return;
+          if (targetSpot && senderId && typeof senderId === 'string') {
+            const key = `${senderId}:::${targetSpot.id}`;
+            notifCounts.set(key, (notifCounts.get(key) || 0) + 1);
+          } else if (targetSpot) {
+            unattributedSpotCheckins[targetSpot.id] = (unattributedSpotCheckins[targetSpot.id] || 0) + 1;
           }
-          if (Array.isArray(user.checkinHistory)) {
-            const localHistCounts = new Map<string, number>();
-            user.checkinHistory.forEach((item: any) => {
-              const targetSpot = findSpotByAnyIdentifier(item.barId || item.spotId || item.barName || item.spotName, BARS_DATA);
-              if (targetSpot) {
-                localHistCounts.set(targetSpot.id, (localHistCounts.get(targetSpot.id) || 0) + 1);
-              }
-            });
-            localHistCounts.forEach((cnt, sId) => {
-              recordUserSpotCheckin(user.id, sId, cnt);
-            });
-          }
-          if (Array.isArray(user.checkedInBars)) {
-            user.checkedInBars.forEach(bId => {
-              const targetSpot = findSpotByAnyIdentifier(bId, BARS_DATA);
-              if (targetSpot) {
-                recordUserSpotCheckin(user.id, targetSpot.id, 1);
-              }
-            });
-          }
-        }
+        });
+        notifCounts.forEach((cnt, key) => {
+          const [sIdUser, sIdSpot] = key.split(':::');
+          recordUserSpotCheckin(sIdUser, sIdSpot, cnt);
+        });
+      } catch (nErr) {
+        console.warn('Could not inspect checkin_notifications collection:', nErr);
+      }
 
-        // 5. Inspect existing 'spots_taps' collection
-        const firestoreSpotPoints: Record<string, number> = {};
-        try {
-          const spotsTapsSnap = await getDocs(collection(db, 'spots_taps'));
-          spotsTapsSnap.forEach(sDoc => {
-            const d = sDoc.data();
-            const val = Math.max(
-              typeof d.points === 'number' ? d.points : 0,
-              typeof d.totalCheckins === 'number' ? d.totalCheckins : 0,
-              typeof d.hops === 'number' ? d.hops : 0,
-              typeof d.taps === 'number' ? d.taps : 0
-            );
-            const targetSpot = findSpotByAnyIdentifier(sDoc.id, BARS_DATA);
-            if (targetSpot && val > 0) {
-              firestoreSpotPoints[targetSpot.id] = Math.max(firestoreSpotPoints[targetSpot.id] || 0, val);
+      // 4. Incorporate current local user check-ins only if non-admin authenticated user
+      if (user.isLoggedIn && user.id && !user.id.startsWith('local-user-') && !isAdmin && !adminUserIds.has(user.id)) {
+        if (user.stamps) {
+          Object.entries(user.stamps).forEach(([key, count]) => {
+            const targetSpot = findSpotByAnyIdentifier(key, BARS_DATA);
+            if (targetSpot && typeof count === 'number' && count > 0) {
+              recordUserSpotCheckin(user.id, targetSpot.id, count);
             }
           });
-        } catch (stErr) {
-          console.warn('Could not inspect spots_taps collection:', stErr);
         }
-
-        // 6. SUM registered users check-ins per spot!
-        const finalCalculatedScores: Record<string, number> = {};
-        BARS_DATA.forEach(b => {
-          let spotTotalCheckins = 0;
-          // Sum across all registered users
-          userSpotCheckins.forEach((userMap) => {
-            const userCount = userMap.get(b.id) || 0;
-            spotTotalCheckins += userCount;
+        if (Array.isArray(user.checkinHistory)) {
+          const localHistCounts = new Map<string, number>();
+          user.checkinHistory.forEach((item: any) => {
+            const targetSpot = findSpotByAnyIdentifier(item.barId || item.spotId || item.barName || item.spotName, BARS_DATA);
+            if (targetSpot) {
+              localHistCounts.set(targetSpot.id, (localHistCounts.get(targetSpot.id) || 0) + 1);
+            }
           });
+          localHistCounts.forEach((cnt, sId) => {
+            recordUserSpotCheckin(user.id, sId, cnt);
+          });
+        }
+        if (Array.isArray(user.checkedInBars)) {
+          user.checkedInBars.forEach(bId => {
+            const targetSpot = findSpotByAnyIdentifier(bId, BARS_DATA);
+            if (targetSpot) {
+              recordUserSpotCheckin(user.id, targetSpot.id, 1);
+            }
+          });
+        }
+      }
 
-          // Add any unattributed checkin documents
-          spotTotalCheckins += (unattributedSpotCheckins[b.id] || 0);
-
-          // Compare with existing recorded points in spots_taps and local cache
-          const fromFirestoreSpots = firestoreSpotPoints[b.id] || 0;
-          const localPoints = getSpotPoints(b);
-
-          finalCalculatedScores[b.id] = Math.max(spotTotalCheckins, fromFirestoreSpots, localPoints);
+      // 5. Inspect existing 'spots_taps' collection
+      const firestoreSpotPoints: Record<string, number> = {};
+      try {
+        const spotsTapsSnap = await getDocs(collection(db, 'spots_taps'));
+        spotsTapsSnap.forEach(sDoc => {
+          const d = sDoc.data();
+          const val = Math.max(
+            typeof d.points === 'number' ? d.points : 0,
+            typeof d.totalCheckins === 'number' ? d.totalCheckins : 0,
+            typeof d.hops === 'number' ? d.hops : 0,
+            typeof d.taps === 'number' ? d.taps : 0
+          );
+          const targetSpot = findSpotByAnyIdentifier(sDoc.id, BARS_DATA);
+          if (targetSpot && val >= 0) {
+            firestoreSpotPoints[targetSpot.id] = Math.max(firestoreSpotPoints[targetSpot.id] || 0, val);
+          }
         });
+      } catch (stErr) {
+        console.warn('Could not inspect spots_taps collection:', stErr);
+      }
 
-        if (!active) return;
+      // 6. Compute authoritative check-in totals per spot
+      const isAuthoritativeFirestoreRead = usersReadOk && checkinsReadOk;
+      const finalCalculatedScores: Record<string, number> = {};
+      BARS_DATA.forEach(b => {
+        let spotTotalCheckins = 0;
+        userSpotCheckins.forEach((userMap) => {
+          const userCount = userMap.get(b.id) || 0;
+          spotTotalCheckins += userCount;
+        });
+        spotTotalCheckins += (unattributedSpotCheckins[b.id] || 0);
 
-        // Persist reconciled points to localStorage and Firestore
-        for (const [spotId, truePoints] of Object.entries(finalCalculatedScores)) {
+        if (isAuthoritativeFirestoreRead) {
+          // Strictly use real Firestore check-ins; never allow stale localStorage or old spots_taps to inflate scores
+          finalCalculatedScores[b.id] = spotTotalCheckins;
+        } else {
+          const fromFirestoreSpots = firestoreSpotPoints[b.id] || 0;
+          const baseline = BASELINE_SPOT_CHECKINS[b.id] || 0;
+          finalCalculatedScores[b.id] = Math.max(spotTotalCheckins, fromFirestoreSpots, baseline);
+        }
+      });
+
+      // Persist reconciled points to localStorage (cleaning any legacy alias/prefix keys) and sync mismatched spots_taps
+      for (const b of BARS_DATA) {
+        const spotId = b.id;
+        const truePoints = finalCalculatedScores[spotId] ?? 0;
+        try {
           localStorage.setItem(`spot_points_${spotId}`, String(truePoints));
           localStorage.setItem(`spot_hops_${spotId}`, String(truePoints));
           localStorage.setItem(`spot_taps_${spotId}`, String(truePoints));
+          localStorage.removeItem(`spot_points_${b.name}`);
+          localStorage.removeItem(`spot_hops_${b.name}`);
+          localStorage.removeItem(`spot_taps_${b.name}`);
+          const parts = spotId.split('-');
+          if (parts.length > 1) {
+            localStorage.removeItem(`spot_points_${parts[0]}`);
+            localStorage.removeItem(`spot_hops_${parts[0]}`);
+            localStorage.removeItem(`spot_taps_${parts[0]}`);
+          }
+        } catch {
+          // ignore localStorage errors
+        }
 
+        const existingFirestoreVal = firestoreSpotPoints[spotId];
+        const needsFirestoreSync =
+          isAuthoritativeFirestoreRead &&
+          auth.currentUser &&
+          ((existingFirestoreVal !== undefined && existingFirestoreVal !== truePoints) ||
+            (existingFirestoreVal === undefined && truePoints > 0));
+
+        if (needsFirestoreSync) {
           try {
             await setDoc(doc(db, 'spots_taps', spotId), {
+              spotId,
+              spotName: b.name,
               points: truePoints,
               hops: truePoints,
               totalCheckins: truePoints,
@@ -3758,55 +4074,69 @@ export default function App() {
             // non-critical error
           }
         }
-
-        if (!active) return;
-        setBars(prevBars => prevBars.map(b => {
-          const correctPoints = finalCalculatedScores[b.id] ?? getSpotPoints(b);
-          return {
-            ...b,
-            hops: correctPoints,
-            totalCheckins: correctPoints,
-            points: correctPoints
-          };
-        }));
-
-        clearAnalyticsReportCache();
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('hop_checkin_updated'));
-        }
-      } catch (err) {
-        console.warn('Error reconciling spot check-ins:', err);
       }
+
+      setBars(prevBars => prevBars.map(b => {
+        const correctPoints = finalCalculatedScores[b.id] ?? 0;
+        return {
+          ...b,
+          hops: correctPoints,
+          totalCheckins: correctPoints,
+          points: correctPoints
+        };
+      }));
+
+      setSelectedBar(prev => {
+        if (!prev) return null;
+        const correctPoints = finalCalculatedScores[prev.id];
+        if (typeof correctPoints !== 'number' || correctPoints === prev.points) return prev;
+        return {
+          ...prev,
+          hops: correctPoints,
+          totalCheckins: correctPoints,
+          points: correctPoints
+        };
+      });
+
+      clearAnalyticsReportCache();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('hop_checkin_updated'));
+      }
+    } catch (err) {
+      console.warn('Error reconciling spot check-ins:', err);
+    }
+  }, [isLocalAuthFallback, isAdmin, user.isLoggedIn, user.id, user.stamps]);
+
+  useEffect(() => {
+    let active = true;
+
+    // First, initialize from exact localStorage / baseline while Firestore reconciliation completes
+    setBars(prevBars => prevBars.map(b => {
+      const currentPoints = getSpotPoints(b);
+      return { ...b, hops: currentPoints, totalCheckins: currentPoints, points: currentPoints };
+    }));
+
+    let unsubscribeCheckins: (() => void) | undefined;
+    let unsubscribeSpotsTaps: (() => void) | undefined;
+    let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleSpotReconcile = () => {
+      if (!active) return;
+      if (reconcileTimer) clearTimeout(reconcileTimer);
+      reconcileTimer = setTimeout(() => {
+        if (active) {
+          reconcileAndSyncSpotCheckins();
+        }
+      }, 250);
     };
 
     reconcileAndSyncSpotCheckins();
 
-    // Listen to checkins collection for real-time additions
-    if (!isLocalAuthFallback) {
+    // Listen to checkins and spots_taps collections for real-time reconciliation
+    if (!isLocalAuthFallback && isFirebaseConfigured && db) {
       try {
-        unsubscribeCheckins = onSnapshot(collection(db, 'checkins'), (snapshot) => {
-          if (!active) return;
-          const liveCheckins: Record<string, number> = {};
-          snapshot.forEach(cDoc => {
-            const data = cDoc.data();
-            const rawSpot = data.spotId || data.barId || data.spotName || data.barName || data.locationName;
-            const targetSpot = findSpotByAnyIdentifier(rawSpot, BARS_DATA);
-            if (targetSpot) {
-              liveCheckins[targetSpot.id] = (liveCheckins[targetSpot.id] || 0) + 1;
-            }
-          });
-
-          setBars(prevBars => prevBars.map(b => {
-            const currentPoints = getSpotPoints(b);
-            const docCount = liveCheckins[b.id] || 0;
-            const updatedPoints = Math.max(currentPoints, docCount);
-            return {
-              ...b,
-              hops: updatedPoints,
-              totalCheckins: updatedPoints,
-              points: updatedPoints
-            };
-          }));
+        unsubscribeCheckins = onSnapshot(collection(db, 'checkins'), () => {
+          scheduleSpotReconcile();
         }, (err) => {
           console.warn("Could not listen to checkins collection:", err);
         });
@@ -3815,34 +4145,8 @@ export default function App() {
       }
 
       try {
-        unsubscribeSpotsTaps = onSnapshot(collection(db, 'spots_taps'), (snapshot) => {
-          if (!active) return;
-          const liveScores: Record<string, number> = {};
-          snapshot.forEach(docSnap => {
-            const data = docSnap.data();
-            const val = Math.max(
-              typeof data.points === 'number' ? data.points : 0,
-              typeof data.hops === 'number' ? data.hops : 0,
-              typeof data.totalCheckins === 'number' ? data.totalCheckins : 0,
-              typeof data.taps === 'number' ? data.taps : 0
-            );
-            const targetSpot = findSpotByAnyIdentifier(docSnap.id, BARS_DATA);
-            if (targetSpot && val > 0) {
-              liveScores[targetSpot.id] = Math.max(liveScores[targetSpot.id] || 0, val);
-            }
-          });
-
-          setBars(prevBars => prevBars.map(b => {
-            const currentPoints = getSpotPoints(b);
-            const incomingPoints = liveScores[b.id] || 0;
-            const finalPoints = Math.max(currentPoints, incomingPoints);
-            return {
-              ...b,
-              hops: finalPoints,
-              totalCheckins: finalPoints,
-              points: finalPoints
-            };
-          }));
+        unsubscribeSpotsTaps = onSnapshot(collection(db, 'spots_taps'), () => {
+          scheduleSpotReconcile();
         }, (err) => {
           console.warn("Could not listen to spots_taps collection:", err);
         });
@@ -3853,10 +4157,18 @@ export default function App() {
 
     return () => {
       active = false;
+      if (reconcileTimer) clearTimeout(reconcileTimer);
       if (unsubscribeCheckins) unsubscribeCheckins();
       if (unsubscribeSpotsTaps) unsubscribeSpotsTaps();
     };
-  }, [isLocalAuthFallback, user.isLoggedIn, user.stamps]);
+  }, [isLocalAuthFallback, reconcileAndSyncSpotCheckins]);
+
+  // Also force a fresh spot reconciliation whenever the Leaderboard modal opens
+  useEffect(() => {
+    if (showScoreModal) {
+      reconcileAndSyncSpotCheckins();
+    }
+  }, [showScoreModal, reconcileAndSyncSpotCheckins]);
 
   // Mark all notifications as read when the user views the profile/notifications tab after a brief delay
   useEffect(() => {
@@ -9894,7 +10206,16 @@ export default function App() {
                   {scoreSubTab === 'global' && (
                     <div className="space-y-2">
                       {(() => {
-                        const sortedGlobalScores = [...globalScores].sort((a, b) => b.points - a.points);
+                        const isSelfPlayer = (p: { id: string; username: string }) =>
+                          user.isLoggedIn &&
+                          (p.id === user.id || p.username.toLowerCase() === user.username.toLowerCase());
+                        const effectivePts = (p: { id: string; username: string; points: number }) =>
+                          isSelfPlayer(p) ? Math.max(p.points, user.points || 0) : p.points;
+                        const sortedGlobalScores = [...globalScores].sort((a, b) => {
+                          const diff = effectivePts(b) - effectivePts(a);
+                          if (diff !== 0) return diff;
+                          return a.username.localeCompare(b.username);
+                        });
                         const globalPageSize = 10;
                         const globalTotalPages = Math.max(1, Math.ceil(sortedGlobalScores.length / globalPageSize));
                         const currentGlobalPage = Math.min(globalScorePage, globalTotalPages - 1);
