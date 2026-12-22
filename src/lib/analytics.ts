@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { collection, addDoc, doc, setDoc, getDocs, query, where, orderBy, limit } from 'firebase/firestore';
+import { collection, addDoc, doc, getDoc, setDoc, getDocs, query, where, orderBy, limit } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebase';
 import { AnalyticsEvent, AnalyticsEventType, MonthlyReport, SpotMonthlyMetrics, TopUserMetrics, DonationRecord, Bar } from '../types';
 import { getDonationsForMonth } from './donations';
+import { extractCheckinDateStr } from './userScoreReconciliation';
 import { 
   getSpotConsumedBeerStyles, 
   getSpotMonthlyConsumedBeerStyles,
@@ -406,25 +407,27 @@ export async function generateMonthlyReport(
 
   // User check-ins & rewards map for Top Users ranking
   const userCheckinsMap = new Map<string, { username: string; checkins: number; rewards: number }>();
+  const eventSpotCheckinCounts = new Map<string, number>();
 
-  // Process all recorded analytics events
+  // Process all recorded analytics events (views, shares, directions, rewards, and event-tracked check-ins)
   for (const evt of allEvents) {
-    let metric = spotMetricsMap.get(evt.spotId);
+    const canonicalSpotId = resolveCanonicalSpotId(evt.spotId || evt.spotName || '', allSpots);
+    let metric = spotMetricsMap.get(canonicalSpotId);
     if (!metric) {
       metric = {
-        spotId: evt.spotId,
-        spotName: evt.spotName || evt.spotId,
+        spotId: canonicalSpotId,
+        spotName: evt.spotName || canonicalSpotId,
         checkins: 0,
         rewards: 0,
         views: 0,
         shares: 0,
         directions: 0
       };
-      spotMetricsMap.set(evt.spotId, metric);
+      spotMetricsMap.set(canonicalSpotId, metric);
     }
 
     if (evt.eventType === 'spot_checkin') {
-      metric.checkins += 1;
+      eventSpotCheckinCounts.set(canonicalSpotId, (eventSpotCheckinCounts.get(canonicalSpotId) || 0) + 1);
       const userKey = evt.userId || evt.username;
       const curUser = userCheckinsMap.get(userKey) || { username: evt.username || 'Utilizador', checkins: 0, rewards: 0 };
       curUser.checkins += 1;
@@ -444,8 +447,11 @@ export async function generateMonthlyReport(
     }
   }
 
-  // 3.1. Reconcile with ALL registered users from Firestore users collection
-  const registeredUserSpotCheckins = new Map<string, Map<string, number>>(); // userId -> (spotId -> count)
+  // 3.1. Read authoritative Firestore 'users' (to resolve names & exclude admin) and 'checkins' filtered strictly by monthKey
+  const adminUserIds = new Set<string>([OFFICIAL_REPORT_EMAIL.toLowerCase()]);
+  const userNamesById = new Map<string, string>();
+  const userCheckinsFallbackMap = new Map<string, Map<string, number>>(); // userId -> (spotId -> count)
+  let checkinsCollectionReadOk = false;
 
   if (isFirebaseConfigured && db) {
     try {
@@ -455,137 +461,179 @@ export async function generateMonthlyReport(
         const uId = uDoc.id;
         const uEmail = (uData.email || '').toLowerCase().trim();
         const uName = uData.username || uEmail.split('@')[0] || 'Utilizador';
-
-        let userMonthCheckins = 0;
-        let userMonthRewards = 0;
-
-        if (!registeredUserSpotCheckins.has(uId)) {
-          registeredUserSpotCheckins.set(uId, new Map<string, number>());
+        userNamesById.set(uId, uName);
+        if (uEmail) {
+          userNamesById.set(uEmail, uName);
         }
-        const userMap = registeredUserSpotCheckins.get(uId)!;
+        if (uEmail === OFFICIAL_REPORT_EMAIL.toLowerCase() || isAdminUser(uEmail)) {
+          adminUserIds.add(uId);
+          return;
+        }
+        if (uId.startsWith('mock_') || uId.startsWith('seed_') || uId.startsWith('local-user-')) {
+          return;
+        }
 
-        // A) History array
+        // Prepare fallback check-in counts from checkinHistory / KNOWN_REGISTERED_USER_CHECKINS strictly for monthKey
+        const uSpotMap = new Map<string, number>();
         if (Array.isArray(uData.checkinHistory)) {
           uData.checkinHistory.forEach((item: any) => {
             if (item && typeof item === 'object') {
-              const itemDate = item.date || (item.timestamp ? String(item.timestamp).slice(0, 10) : '');
-              const itemMonth = itemDate ? itemDate.slice(0, 7) : '';
-              if (!itemMonth || itemMonth === monthKey) {
-                userMonthCheckins++;
-                const spotId = item.barId || item.spotId;
+              const dateStr = extractCheckinDateStr(item.date || item.timestamp);
+              if (dateStr && dateStr.slice(0, 7) === monthKey) {
+                const rawSpot = item.barId || item.spotId || item.barName || item.spotName;
+                const spotId = resolveCanonicalSpotId(String(rawSpot || ''), allSpots);
                 if (spotId) {
-                  userMap.set(spotId, (userMap.get(spotId) || 0) + 1);
+                  uSpotMap.set(spotId, (uSpotMap.get(spotId) || 0) + 1);
                 }
               }
             }
           });
         }
 
-        // B) Known registered user check-in map (restores check-ins from registered users)
         const knownList = KNOWN_REGISTERED_USER_CHECKINS[uId] || KNOWN_REGISTERED_USER_CHECKINS[uEmail];
         if (knownList && knownList.length > 0) {
-          let knownSum = 0;
           knownList.forEach(kc => {
-            const kcMonth = kc.date ? kc.date.slice(0, 7) : monthKey;
-            if (kcMonth === monthKey) {
-              knownSum += kc.count;
-              userMap.set(kc.spotId, Math.max(userMap.get(kc.spotId) || 0, kc.count));
+            const kcDate = kc.date ? extractCheckinDateStr(kc.date) : null;
+            if (kcDate && kcDate.slice(0, 7) === monthKey) {
+              const spotId = resolveCanonicalSpotId(kc.spotId || kc.spotName, allSpots);
+              uSpotMap.set(spotId, Math.max(uSpotMap.get(spotId) || 0, kc.count));
             }
           });
-          userMonthCheckins = Math.max(userMonthCheckins, knownSum);
-        } else if (typeof uData.points === 'number' && uData.points > 0 && (monthKey === '2026-09' || monthKey === getCurrentMonthKey())) {
-          userMonthCheckins = Math.max(userMonthCheckins, uData.points);
         }
 
-        if (userMonthCheckins > 0) {
-          const curUser = userCheckinsMap.get(uId) || { username: uName, checkins: 0, rewards: 0 };
-          curUser.checkins = Math.max(curUser.checkins, userMonthCheckins);
-          userCheckinsMap.set(uId, curUser);
+        if (uSpotMap.size > 0) {
+          userCheckinsFallbackMap.set(uId, uSpotMap);
         }
       });
     } catch (usersErr) {
       console.warn('Notice querying users in generateMonthlyReport:', usersErr);
     }
-  }
 
-  // Sum all registered user check-ins per spot
-  registeredUserSpotCheckins.forEach((userMap) => {
-    userMap.forEach((count, spotId) => {
-      let metric = spotMetricsMap.get(spotId);
-      if (metric) {
-        metric.checkins = (metric.checkins || 0) + count;
-      }
-    });
-  });
+    // Query Firestore 'checkins' collection directly (single source of truth for monthly check-ins)
+    const fbSpotCheckinCounts = new Map<string, number>();
+    const fbUserCheckinCounts = new Map<string, number>();
 
-  // 3.2. Reconcile with spots_taps collection in Firestore and localStorage
-  if (isFirebaseConfigured && db) {
     try {
-      const spotsTapsSnap = await getDocs(collection(db, 'spots_taps'));
-      spotsTapsSnap.forEach(sDoc => {
-        const d = sDoc.data();
-        const pts = Math.max(
-          typeof d.points === 'number' ? d.points : 0,
-          typeof d.totalCheckins === 'number' ? d.totalCheckins : 0,
-          typeof d.hops === 'number' ? d.hops : 0,
-          typeof d.taps === 'number' ? d.taps : 0
-        );
-        if (pts > 0) {
-          let metric = spotMetricsMap.get(sDoc.id);
-          if (metric) {
-            metric.checkins = Math.max(metric.checkins, pts);
-          }
+      const checkinsSnap = await getDocs(collection(db, 'checkins'));
+      checkinsCollectionReadOk = true;
+      checkinsSnap.forEach(cDoc => {
+        const c = cDoc.data();
+        const cEmail = (c.userEmail || c.email || '').toLowerCase().trim();
+        const uId = String(c.userId || c.uid || c.user_id || cEmail || 'anonymous');
+        if (cEmail === OFFICIAL_REPORT_EMAIL.toLowerCase() || isAdminUser(cEmail) || adminUserIds.has(uId)) {
+          return;
+        }
+
+        const dateStr =
+          extractCheckinDateStr(c.dateString) ||
+          extractCheckinDateStr(c.date) ||
+          extractCheckinDateStr(c.timestamp) ||
+          extractCheckinDateStr(c.createdAt);
+
+        if (!dateStr || dateStr.slice(0, 7) !== monthKey) {
+          return;
+        }
+
+        const rawSpot = c.spotId || c.barId || c.spotName || c.barName || c.locationName;
+        const spotId = resolveCanonicalSpotId(String(rawSpot || ''), allSpots);
+        if (spotId) {
+          fbSpotCheckinCounts.set(spotId, (fbSpotCheckinCounts.get(spotId) || 0) + 1);
+        }
+
+        fbUserCheckinCounts.set(uId, (fbUserCheckinCounts.get(uId) || 0) + 1);
+      });
+    } catch (checkinsErr) {
+      console.warn('Notice querying checkins in generateMonthlyReport:', checkinsErr);
+    }
+
+    if (checkinsCollectionReadOk) {
+      // Authoritative reconciliation: take max per spot/user between 'checkins' docs and 'analytics_events' to prevent double counting
+      const allSpotIds = new Set<string>([...fbSpotCheckinCounts.keys(), ...eventSpotCheckinCounts.keys()]);
+      allSpotIds.forEach(spotId => {
+        let metric = spotMetricsMap.get(spotId);
+        if (!metric) {
+          metric = {
+            spotId,
+            spotName: spotId,
+            checkins: 0,
+            rewards: 0,
+            views: 0,
+            shares: 0,
+            directions: 0
+          };
+          spotMetricsMap.set(spotId, metric);
+        }
+        metric.checkins = Math.max(fbSpotCheckinCounts.get(spotId) || 0, eventSpotCheckinCounts.get(spotId) || 0);
+      });
+
+      fbUserCheckinCounts.forEach((cnt, uId) => {
+        const uName = userNamesById.get(uId) || uId.split('@')[0] || 'Utilizador';
+        const curUser = userCheckinsMap.get(uId) || { username: uName, checkins: 0, rewards: 0 };
+        curUser.checkins = Math.max(curUser.checkins, cnt);
+        userCheckinsMap.set(uId, curUser);
+      });
+    } else {
+      // Fallback only if 'checkins' collection was unreadable
+      const fallbackSpotTotals = new Map<string, number>();
+      userCheckinsFallbackMap.forEach((spotMap, uId) => {
+        let userTotal = 0;
+        spotMap.forEach((cnt, spotId) => {
+          userTotal += cnt;
+          fallbackSpotTotals.set(spotId, (fallbackSpotTotals.get(spotId) || 0) + cnt);
+        });
+        if (userTotal > 0) {
+          const uName = userNamesById.get(uId) || 'Utilizador';
+          const curUser = userCheckinsMap.get(uId) || { username: uName, checkins: 0, rewards: 0 };
+          curUser.checkins = Math.max(curUser.checkins, userTotal);
+          userCheckinsMap.set(uId, curUser);
         }
       });
-    } catch (stErr) {
-      console.warn('Notice querying spots_taps in generateMonthlyReport:', stErr);
-    }
-  }
 
-  // 3.3. Reconcile with localStorage spot points
-  for (const s of allSpots) {
-    try {
-      const localVal = localStorage.getItem(`spot_points_${s.id}`) || localStorage.getItem(`spot_hops_${s.id}`);
-      if (localVal) {
-        const parsed = parseInt(localVal, 10);
-        if (!isNaN(parsed) && parsed > 0) {
-          let metric = spotMetricsMap.get(s.id);
-          if (metric) {
-            metric.checkins = Math.max(metric.checkins, parsed);
-          }
+      const allSpotIds = new Set<string>([...fallbackSpotTotals.keys(), ...eventSpotCheckinCounts.keys()]);
+      allSpotIds.forEach(spotId => {
+        const metric = spotMetricsMap.get(spotId);
+        if (metric) {
+          metric.checkins = Math.max(fallbackSpotTotals.get(spotId) || 0, eventSpotCheckinCounts.get(spotId) || 0);
         }
+      });
+    }
+  } else {
+    // Local/offline mode: use event-tracked check-ins only
+    eventSpotCheckinCounts.forEach((cnt, spotId) => {
+      const metric = spotMetricsMap.get(spotId);
+      if (metric) {
+        metric.checkins = cnt;
       }
-    } catch (e) {}
+    });
   }
 
-  // 3.4. Fast batch query for consumed styles across all spots
+  // 3.4. Fast batch query for consumed styles across all spots for this specific month
   const batchSpotStyles = await fetchAllConsumedBeerStylesForMonth(monthKey);
 
-  // Spot styles mapping for specific known styles
-  const knownStylesPerSpot: Record<string, Record<string, number>> = {
+  // Spot styles fallback strictly for September 2026 historical baseline (only if spot had check-ins that month)
+  const knownStylesPerSpot: Record<string, Record<string, number>> = monthKey === '2026-09' ? {
     'prost-guimaraes': { 'Weissbier': 7 },
     'cervejaria-do-carmo-porto': { 'Indian Pale Ale (IPA)': 1 },
     'marrafa-jesufrei': { 'Amber Ale / Red Ale': 1 },
     'catraio-craft-beer-shop-bar-porto': { 'Craft Beer': 6 },
-    'catraio': { 'Craft Beer': 6 },
     'mania-beer-brewery-lagos': { 'Craft Beer': 1 },
     'algarvian-brewing-company-portimao': { 'Craft Beer': 1 },
     'azores-brewing-company-acores': { 'Craft Beer': 1 },
-    'azores-brewing': { 'Craft Beer': 1 },
     'beerstore-pt-acores': { 'Craft Beer': 1 },
-    'beerstore-pt': { 'Craft Beer': 1 }
-  };
+  } : {};
 
   const spotsBreakdown = Array.from(spotMetricsMap.values())
     .sort((a, b) => (b.checkins + b.views + b.directions + b.shares) - (a.checkins + a.views + a.directions + a.shares));
 
   const topUsers: TopUserMetrics[] = Array.from(userCheckinsMap.entries())
+    .filter(([userId]) => !adminUserIds.has(userId))
     .map(([userId, data]) => ({
       userId,
       username: data.username,
       checkinsCount: data.checkins,
       rewardsCount: data.rewards
     }))
+    .filter(u => u.checkinsCount > 0 || u.rewardsCount > 0)
     .sort((a, b) => b.checkinsCount - a.checkinsCount)
     .slice(0, 15);
 
@@ -596,11 +644,13 @@ export async function generateMonthlyReport(
   let totalDirections = 0;
 
   for (const s of spotsBreakdown) {
-    const spotStyles = {
-      ...(knownStylesPerSpot[s.spotId] || {}),
+    const monthlyRecorded = {
       ...(batchSpotStyles[s.spotId] || {}),
       ...(getSpotMonthlyConsumedBeerStyles(s.spotId, monthKey) || {})
     };
+    const spotStyles = Object.keys(monthlyRecorded).length > 0
+      ? monthlyRecorded
+      : (s.checkins > 0 ? (knownStylesPerSpot[s.spotId] || {}) : {});
     s.consumedStyles = spotStyles;
 
     totalCheckins += s.checkins;
@@ -978,96 +1028,207 @@ export function formatEmailReportHtml(report: MonthlyReport): string {
 }
 
 /**
- * Dispatches and records the sending of monthly report to cobeertaste@gmail.com
+ * Fetches server-side email delivery configuration and dispatched months status.
  */
-export async function sendMonthlyReportEmail(report: MonthlyReport): Promise<{
+export async function getMonthlyReportEmailStatus(): Promise<{
+  emailConfigured: boolean;
+  emailProvider: 'resend' | 'smtp' | 'none';
+  dispatchedMonths: string[];
+}> {
+  try {
+    const response = await fetch('/api/monthly-reports');
+    if (!response.ok) {
+      return { emailConfigured: false, emailProvider: 'none', dispatchedMonths: [] };
+    }
+    const data = await response.json();
+    return {
+      emailConfigured: Boolean(data?.emailConfigured),
+      emailProvider: data?.emailProvider || 'none',
+      dispatchedMonths: Array.isArray(data?.dispatchedMonths) ? data.dispatchedMonths : [],
+    };
+  } catch {
+    return { emailConfigured: false, emailProvider: 'none', dispatchedMonths: [] };
+  }
+}
+
+/**
+ * Dispatches the monthly report to cobeertaste@gmail.com via the backend email API (Resend or SMTP).
+ * Only marks the report as 'sent' / emailDispatched: true when the email is genuinely delivered.
+ */
+export async function sendMonthlyReportEmail(
+  report: MonthlyReport,
+  options: { forceResend?: boolean } = {}
+): Promise<{
   success: boolean;
+  delivered: boolean;
+  emailConfigured: boolean;
+  provider?: 'resend' | 'smtp' | 'none';
   message: string;
   mailToUrl: string;
+  error?: string;
 }> {
+  const plainText = formatEmailReportPlainText(report);
+  const htmlBody = formatEmailReportHtml(report);
   const subject = encodeURIComponent(`[Hop-Map] Relatório Mensal - ${report.monthLabel} (${report.month})`);
-  const bodyText = encodeURIComponent(formatEmailReportPlainText(report));
-  const mailToUrl = `mailto:${report.recipientEmail}?subject=${subject}&body=${bodyText}`;
+  const bodyText = encodeURIComponent(plainText);
+  const mailToUrl = `mailto:${OFFICIAL_REPORT_EMAIL}?subject=${subject}&body=${bodyText}`;
 
-  // Update report status
+  let delivered = false;
+  let emailConfigured = false;
+  let provider: 'resend' | 'smtp' | 'none' = 'none';
+  let messageId: string | undefined;
+  let deliveryError: string | undefined;
+  const nowIso = new Date().toISOString();
+
+  try {
+    const response = await fetch('/api/send-monthly-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        report: { ...report, recipientEmail: OFFICIAL_REPORT_EMAIL },
+        textBody: plainText,
+        htmlBody,
+        forceResend: Boolean(options.forceResend),
+      }),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    delivered = Boolean(response.ok && data?.delivered);
+    emailConfigured = Boolean(data?.emailConfigured);
+    provider = data?.provider || 'none';
+    messageId = data?.messageId;
+    deliveryError = data?.error;
+  } catch (err: any) {
+    deliveryError = err?.message || 'Erro de ligação ao servidor de envio de e-mail.';
+  }
+
+  // Only mark as 'sent' when actual email delivery succeeded
   const updatedReport: MonthlyReport = {
     ...report,
-    status: 'sent',
-    sentAt: new Date().toISOString()
+    recipientEmail: OFFICIAL_REPORT_EMAIL,
+    status: delivered ? 'sent' : 'generated',
+    emailDispatched: delivered,
+    deliveryProvider: provider,
+    ...(messageId ? { deliveryMessageId: messageId } : {}),
+    ...(deliveryError ? { deliveryError } : {}),
+    ...(delivered ? { sentAt: nowIso } : {}),
+    lastAttemptAt: nowIso,
   };
 
   saveReportLocally(updatedReport);
 
-  // Save record in Firestore if configured
+  // Persist honest delivery status in Firestore if configured
   if (isFirebaseConfigured && db) {
     try {
       await setDoc(doc(db, 'monthly_reports', `report_${report.month}`), {
         ...updatedReport,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso,
       }, { merge: true });
     } catch (e) {
       console.warn('Note updating report in Firestore:', e);
     }
   }
 
-  // Backup sync to server endpoint
-  try {
-    fetch('/api/record-monthly-report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updatedReport)
-    }).catch(() => {});
-  } catch (err) {
-    // Non-blocking
+  if (delivered) {
+    return {
+      success: true,
+      delivered: true,
+      emailConfigured: true,
+      provider,
+      message: `Relatório de ${report.monthLabel} enviado automaticamente para ${OFFICIAL_REPORT_EMAIL}.`,
+      mailToUrl,
+    };
   }
 
   return {
-    success: true,
-    message: `Relatório de ${report.monthLabel} preparado com sucesso para envio para ${report.recipientEmail}.`,
-    mailToUrl
+    success: false,
+    delivered: false,
+    emailConfigured,
+    provider,
+    error: deliveryError,
+    message: emailConfigured
+      ? `Não foi possível enviar o e-mail automaticamente (${deliveryError || 'erro desconhecido'}).`
+      : `Envio automático pendente: falta configurar RESEND_API_KEY ou SMTP_USER/SMTP_PASS no servidor. Pode abrir o cliente de e-mail para enviar manualmente.`,
+    mailToUrl,
   };
 }
 
+let emailConfigUnavailableUntil = 0;
+
 /**
- * Automatically checks and dispatches the previous month's metrics report to cobeertaste@gmail.com on the 1st of each month.
- * Rule: Metrics start in August 2026 (2026-08) and are sent automatically on day 1 of the following month.
- * For example, on October 1st, the full previous month of September (2026-09) is sent to cobeertaste@gmail.com.
+ * Automatically checks and dispatches any completed undispatched months (from 2026-08 up to last month)
+ * to cobeertaste@gmail.com via the backend email API. Never marks a month as sent unless delivery succeeds.
  */
 export async function checkAndAutoDispatchMonthlyReport(allSpots: Bar[]): Promise<MonthlyReport | null> {
   const now = new Date();
-  
-  // Calculate previous complete month key (e.g. if now is in October 2026, prev is September 2026)
   const prevMonthKey = getPreviousMonthKey(now);
 
-  // Rule 1: Metrics strictly start in August 2026 ('2026-08').
-  // Months prior to 2026-08 (e.g. July 2026) have no metrics and must not be generated or dispatched.
   if (prevMonthKey < METRICS_START_MONTH) {
     return null;
   }
 
-  const autoSentKey = `hop_monthly_report_auto_sent_${prevMonthKey}`;
-  const alreadySent = localStorage.getItem(autoSentKey);
+  if (Date.now() < emailConfigUnavailableUntil) {
+    return null;
+  }
 
-  // Rule 2: Sent automatically on day 1 of the following month (e.g. 1 de Outubro for Setembro metrics).
-  // Also dispatches on any subsequent day if day 1 was missed, ensuring metrics are never lost.
-  const isEligibleForDispatch = now.getDate() >= 1;
+  // Check if server email transport is configured before generating/dispatching reports
+  const status = await getMonthlyReportEmailStatus();
+  if (!status.emailConfigured) {
+    emailConfigUnavailableUntil = Date.now() + 30 * 60 * 1000;
+    console.warn(`[Hop-Map Auto-Report] Envio automático para ${OFFICIAL_REPORT_EMAIL} inativo: configure RESEND_API_KEY ou SMTP_USER/SMTP_PASS no servidor.`);
+    return null;
+  }
 
-  if (isEligibleForDispatch && !alreadySent) {
-    const isFirstDay = now.getDate() === 1;
-    const scheduledDateLabel = getDispatchDateLabel(prevMonthKey);
-    console.log(`[Hop-Map Auto-Report] ${isFirstDay ? 'Dia 1 do mês detetado.' : 'Mês anterior concluído detetado.'} A gerar e enviar relatório do mês completo anterior de ${getMonthLabel(prevMonthKey)} (${prevMonthKey}) para ${OFFICIAL_REPORT_EMAIL} (Agendamento: ${scheduledDateLabel})...`);
+  // Build ordered list of all completed months from METRICS_START_MONTH through prevMonthKey
+  const completedMonths = getAvailableReportMonths(now)
+    .filter(m => m.isComplete && m.key >= METRICS_START_MONTH)
+    .map(m => m.key)
+    .sort();
+
+  const serverDispatched = new Set(status.dispatchedMonths);
+  let lastDispatched: MonthlyReport | null = null;
+
+  for (const monthKey of completedMonths) {
+    if (serverDispatched.has(monthKey)) {
+      continue;
+    }
+
+    const autoSentKey = `hop_monthly_report_auto_sent_${monthKey}`;
+    if (localStorage.getItem(autoSentKey)) {
+      continue;
+    }
+
+    // Check Firestore monthly_reports to avoid duplicate sends across browsers/devices
+    if (isFirebaseConfigured && db) {
+      try {
+        const snap = await getDoc(doc(db, 'monthly_reports', `report_${monthKey}`));
+        if (snap.exists() && snap.data()?.emailDispatched === true) {
+          localStorage.setItem(autoSentKey, snap.data()?.sentAt || new Date().toISOString());
+          continue;
+        }
+      } catch {
+        // Proceed cleanly to server check (server also deduplicates)
+      }
+    }
+
+    console.log(`[Hop-Map Auto-Report] A gerar e enviar relatório completo de ${getMonthLabel(monthKey)} (${monthKey}) para ${OFFICIAL_REPORT_EMAIL}...`);
     try {
-      const report = await generateMonthlyReport(prevMonthKey, allSpots);
-      await sendMonthlyReportEmail(report);
-      localStorage.setItem(autoSentKey, new Date().toISOString());
-      console.log(`[Hop-Map Auto-Report] ✅ Relatório mensal de ${report.monthLabel} (${report.month}) enviado automaticamente com sucesso para ${OFFICIAL_REPORT_EMAIL}.`);
-      return report;
+      const report = await generateMonthlyReport(monthKey, allSpots, true);
+      const result = await sendMonthlyReportEmail(report);
+      if (result.delivered) {
+        localStorage.setItem(autoSentKey, new Date().toISOString());
+        console.log(`[Hop-Map Auto-Report] ✅ Relatório mensal de ${report.monthLabel} (${monthKey}) enviado com sucesso para ${OFFICIAL_REPORT_EMAIL}.`);
+        lastDispatched = { ...report, status: 'sent', emailDispatched: true, sentAt: new Date().toISOString() };
+      } else {
+        console.warn(`[Hop-Map Auto-Report] ⚠️ Envio de ${monthKey} não concluído: ${result.error || result.message}`);
+        if (!result.emailConfigured) {
+          emailConfigUnavailableUntil = Date.now() + 30 * 60 * 1000;
+          break;
+        }
+      }
     } catch (e) {
-      console.error('[Hop-Map Auto-Report] Erro ao enviar relatório automático:', e);
-      return null;
+      console.error(`[Hop-Map Auto-Report] Erro ao enviar relatório automático de ${monthKey}:`, e);
     }
   }
 
-  return null;
+  return lastDispatched;
 }
-

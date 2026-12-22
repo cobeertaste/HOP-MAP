@@ -1323,7 +1323,13 @@ export const ALL_SPOTS: Bar[] = [
     facebookUrl: "https://www.facebook.com/ArmazemCerveja/",
     latitude: 41.14764684654752,
     longitude: -8.603760596793526,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 12,
+    petFriendly: true,
+    hasFood: true,
+    hasTerrace: true,
+    hasParking: false,
+    isVerified: true
   },
   {
     id: "a-fabrica-da-picaria-brew-pub-porto",
@@ -1393,7 +1399,13 @@ export const ALL_SPOTS: Bar[] = [
     instagramUrl: "https://www.instagram.com/magnificabeerhouse/",
     latitude: 38.568464341720045,
     longitude: -7.909379699572866,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 8,
+    petFriendly: true,
+    hasFood: true,
+    hasTerrace: true,
+    hasParking: true,
+    isVerified: true
   },
   {
     id: "barona-craft-beer-house-castelo-de-vide",
@@ -1456,7 +1468,13 @@ export const ALL_SPOTS: Bar[] = [
     facebookUrl: "https://www.facebook.com/Capt.Tap/?locale=pt_PT",
     latitude: 38.52407345062269,
     longitude: -8.896211183375893,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 8,
+    petFriendly: true,
+    hasFood: true,
+    hasTerrace: false,
+    hasParking: true,
+    isVerified: true
   },
   {
     id: "ophiussa-taproom-setubal",
@@ -1518,7 +1536,13 @@ export const ALL_SPOTS: Bar[] = [
     instagramUrl: "https://www.instagram.com/thecollabbarlagos/",
     latitude: 37.09828003236263,
     longitude: -8.669246653339107,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 8,
+    petFriendly: true,
+    hasFood: true,
+    hasTerrace: true,
+    hasParking: false,
+    isVerified: true
   },
   {
     id: "mania-beer-brewery-lagos",
@@ -1707,7 +1731,13 @@ export const ALL_SPOTS: Bar[] = [
     facebookUrl: "https://www.facebook.com/dossantoscraftbeer",
     latitude: 37.12090579357722,
     longitude: -8.487481043229815,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 6,
+    petFriendly: false,
+    hasFood: true,
+    hasTerrace: false,
+    hasParking: true,
+    isVerified: true
   },
   {
     id: "cerveja-dos-diabos-porto",
@@ -1728,7 +1758,15 @@ export const ALL_SPOTS: Bar[] = [
     facebookUrl: "https://www.facebook.com/CervejaDosDiabos/%3Flocale%3Dpt_PT",
     latitude: 41.149665715606446,
     longitude: -8.587694784020254,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 12,
+    petFriendly: true,
+    hasFood: true,
+    hasTerrace: true,
+    hasParking: true,
+    parkingNotePT: "Sim (na rua)",
+    parkingNoteEN: "Yes (street)",
+    isVerified: true
   },
   {
     id: "cantinho-cafe-figueira-de-castelo-rodrigo",
@@ -1938,7 +1976,15 @@ export const ALL_SPOTS: Bar[] = [
     facebookUrl: "https://www.facebook.com/12mariascervejasartesanais/",
     latitude: 40.69899584775072,
     longitude: -8.553025624282064,
-    hasApplePay: true
+    hasApplePay: true,
+    taps: 8,
+    petFriendly: true,
+    hasFood: true,
+    hasTerrace: true,
+    hasParking: true,
+    parkingNotePT: "Sim (na rua)",
+    parkingNoteEN: "Yes (street)",
+    isVerified: true
   },
   {
     id: "monja-penafiel",

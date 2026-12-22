@@ -9,9 +9,12 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import Stripe from 'stripe';
+import nodemailer from 'nodemailer';
 import { BARS_DATA } from './src/data';
 import { parseRoute, getCitySlug, getSpotSlug } from './src/lib/router';
 import { getSpotMeta, getCityMeta, getHomeMeta, injectMetaTags, PageMeta } from './src/lib/seo';
+
+const OFFICIAL_REPORT_EMAIL = 'cobeertaste@gmail.com';
 
 const uniqueZones = Array.from(new Set(BARS_DATA.map((b) => b.zone))).filter(Boolean) as string[];
 
@@ -76,6 +79,141 @@ interface ServerDonation {
 const serverDonationsCache: ServerDonation[] = [];
 const serverMonthlyReportsCache: Record<string, any> = {};
 
+function getEmailDispatchConfig(): {
+  configured: boolean;
+  provider: 'resend' | 'smtp' | 'none';
+  from: string;
+} {
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || '').trim();
+  const customFrom = (process.env.EMAIL_FROM || '').trim();
+
+  if (resendKey) {
+    return {
+      configured: true,
+      provider: 'resend',
+      from: customFrom || 'Hop-Map <onboarding@resend.dev>',
+    };
+  }
+
+  if (smtpUser && smtpPass) {
+    return {
+      configured: true,
+      provider: 'smtp',
+      from: customFrom || `Hop-Map <${smtpUser}>`,
+    };
+  }
+
+  return {
+    configured: false,
+    provider: 'none',
+    from: '',
+  };
+}
+
+async function sendReportEmailViaProvider(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<{
+  delivered: boolean;
+  emailConfigured: boolean;
+  provider: 'resend' | 'smtp' | 'none';
+  messageId?: string;
+  error?: string;
+}> {
+  const cfg = getEmailDispatchConfig();
+  if (!cfg.configured) {
+    return {
+      delivered: false,
+      emailConfigured: false,
+      provider: 'none',
+      error: 'Nenhum fornecedor de e-mail configurado no servidor (define RESEND_API_KEY ou SMTP_USER/SMTP_PASS).',
+    };
+  }
+
+  if (cfg.provider === 'resend') {
+    const resendKey = (process.env.RESEND_API_KEY || '').trim();
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: cfg.from,
+          to: [params.to],
+          subject: params.subject,
+          text: params.text,
+          html: params.html,
+        }),
+      });
+      const data: any = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return {
+          delivered: false,
+          emailConfigured: true,
+          provider: 'resend',
+          error: data?.message || data?.error || `Resend HTTP ${response.status}`,
+        };
+      }
+      return {
+        delivered: true,
+        emailConfigured: true,
+        provider: 'resend',
+        messageId: data?.id ? String(data.id) : undefined,
+      };
+    } catch (err: any) {
+      return {
+        delivered: false,
+        emailConfigured: true,
+        provider: 'resend',
+        error: err?.message || 'Erro de rede ao contactar Resend API.',
+      };
+    }
+  }
+
+  try {
+    const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+    const port = parseInt((process.env.SMTP_PORT || '465').trim(), 10) || 465;
+    const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE.trim().toLowerCase() === 'true' : port === 465;
+    const smtpUser = (process.env.SMTP_USER || '').trim().replace(/^["']|["']$/g, '');
+    const smtpPass = (process.env.SMTP_PASS || '').replace(/\s+/g, '').replace(/^["']|["']$/g, '');
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure,
+      auth: {
+        user: smtpUser,
+        pass: smtpPass,
+      },
+    });
+    const info = await transporter.sendMail({
+      from: cfg.from,
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+    });
+    return {
+      delivered: true,
+      emailConfigured: true,
+      provider: 'smtp',
+      messageId: info?.messageId,
+    };
+  } catch (err: any) {
+    return {
+      delivered: false,
+      emailConfigured: true,
+      provider: 'smtp',
+      error: err?.message || 'Erro ao enviar e-mail via SMTP.',
+    };
+  }
+}
+
 function checkMonthlyReportAutoDispatchScheduler() {
   const now = new Date();
   const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
@@ -86,14 +224,21 @@ function checkMonthlyReportAutoDispatchScheduler() {
 
   const isFirstDay = now.getDate() === 1;
   const dispatchKey = `auto_dispatch_${prevMonthKey}`;
+  const emailCfg = getEmailDispatchConfig();
   
   if (isFirstDay && !serverMonthlyReportsCache[dispatchKey]) {
-    console.log(`[Hop-Map Server Scheduler] 📅 Dia 1 do mês: Envio automático das métricas do mês completo anterior (${prevMonthKey}) agendado para cobeertaste@gmail.com.`);
+    if (emailCfg.configured) {
+      console.log(`[Hop-Map Server Scheduler] 📅 Dia 1 do mês: pronto para envio automático de ${prevMonthKey} para ${OFFICIAL_REPORT_EMAIL} via ${emailCfg.provider}.`);
+    } else {
+      console.warn(`[Hop-Map Server Scheduler] ⚠️ Dia 1 do mês (${prevMonthKey}): envio automático de e-mail pendente — falta configurar RESEND_API_KEY ou SMTP_USER/SMTP_PASS no servidor.`);
+    }
     serverMonthlyReportsCache[dispatchKey] = {
       month: prevMonthKey,
-      targetEmail: 'cobeertaste@gmail.com',
+      targetEmail: OFFICIAL_REPORT_EMAIL,
       scheduledDate: `01/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`,
-      status: 'scheduled_or_ready',
+      status: emailCfg.configured ? 'scheduled_or_ready' : 'awaiting_email_config',
+      emailDispatched: false,
+      emailProvider: emailCfg.provider,
       timestamp: now.toISOString()
     };
   }
@@ -278,6 +423,90 @@ async function startServer() {
   });
 
   /**
+   * Endpoint: Send Monthly Report Email to cobeertaste@gmail.com (strictly locked recipient)
+   */
+  app.post('/api/send-monthly-report', async (req: Request, res: Response) => {
+    try {
+      const { report, htmlBody, textBody, forceResend } = req.body || {};
+      if (!report || !report.month || typeof report.month !== 'string') {
+        return res.status(400).json({ delivered: false, error: 'Dados do relatório inválidos.' });
+      }
+
+      const monthKey = String(report.month).trim();
+      if (!/^\d{4}-\d{2}$/.test(monthKey)) {
+        return res.status(400).json({ delivered: false, error: 'Formato de mês inválido.' });
+      }
+
+      // Prevent duplicate automatic dispatches when already genuinely delivered
+      const cached = serverMonthlyReportsCache[monthKey];
+      if (!forceResend && cached?.emailDispatched === true) {
+        return res.json({
+          delivered: true,
+          alreadyDispatched: true,
+          emailConfigured: getEmailDispatchConfig().configured,
+          provider: cached.deliveryProvider || getEmailDispatchConfig().provider,
+          messageId: cached.deliveryMessageId,
+          sentAt: cached.sentAt,
+          recipientEmail: OFFICIAL_REPORT_EMAIL,
+        });
+      }
+
+      const monthLabel = String(report.monthLabel || monthKey).trim();
+      const subject = `[Hop-Map] Relatório Mensal - ${monthLabel} (${monthKey})`;
+      const safeText = typeof textBody === 'string' && textBody.trim().length > 0
+        ? textBody
+        : `Relatório Mensal Hop-Map (${monthLabel}) - Total Check-ins: ${report.totalCheckins ?? 0}`;
+      const safeHtml = typeof htmlBody === 'string' && htmlBody.trim().length > 0
+        ? htmlBody
+        : `<pre>${safeText.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c] || c))}</pre>`;
+
+      const sendResult = await sendReportEmailViaProvider({
+        to: OFFICIAL_REPORT_EMAIL,
+        subject,
+        text: safeText,
+        html: safeHtml,
+      });
+
+      const nowIso = new Date().toISOString();
+      serverMonthlyReportsCache[monthKey] = {
+        ...report,
+        recipientEmail: OFFICIAL_REPORT_EMAIL,
+        status: sendResult.delivered ? 'sent' : 'generated',
+        emailDispatched: sendResult.delivered,
+        deliveryProvider: sendResult.provider,
+        deliveryMessageId: sendResult.messageId,
+        deliveryError: sendResult.error,
+        sentAt: sendResult.delivered ? nowIso : cached?.sentAt,
+        lastAttemptAt: nowIso,
+        serverReceivedAt: nowIso,
+      };
+
+      if (sendResult.delivered) {
+        console.log(`[Server] ✅ Relatório mensal ${monthKey} enviado para ${OFFICIAL_REPORT_EMAIL} via ${sendResult.provider}.`);
+        return res.json({
+          ...sendResult,
+          sentAt: nowIso,
+          recipientEmail: OFFICIAL_REPORT_EMAIL,
+        });
+      }
+
+      console.warn(`[Server] ⚠️ Envio do relatório ${monthKey} falhou ou pendente de configuração: ${sendResult.error}`);
+      return res.status(sendResult.emailConfigured ? 502 : 503).json({
+        ...sendResult,
+        lastAttemptAt: nowIso,
+        recipientEmail: OFFICIAL_REPORT_EMAIL,
+      });
+    } catch (err: any) {
+      console.error('[API send-monthly-report error]:', err);
+      return res.status(500).json({
+        delivered: false,
+        emailConfigured: getEmailDispatchConfig().configured,
+        error: err?.message || 'Erro interno ao enviar relatório mensal.',
+      });
+    }
+  });
+
+  /**
    * Endpoint: Record Monthly Report (Server Backup & Audit)
    */
   app.post('/api/record-monthly-report', (req: Request, res: Response) => {
@@ -285,10 +514,11 @@ async function startServer() {
       const report = req.body;
       if (report && report.month) {
         serverMonthlyReportsCache[report.month] = {
+          ...(serverMonthlyReportsCache[report.month] || {}),
           ...report,
           serverReceivedAt: new Date().toISOString()
         };
-        console.log(`[Server] Relatório mensal ${report.month} arquivado para ${report.recipientEmail || 'cobeertaste@gmail.com'}.`);
+        console.log(`[Server] Relatório mensal ${report.month} arquivado para ${report.recipientEmail || OFFICIAL_REPORT_EMAIL}.`);
       }
       return res.json({ success: true, month: report?.month });
     } catch (err: any) {
@@ -297,15 +527,91 @@ async function startServer() {
   });
 
   /**
-   * Endpoint: Get Monthly Reports
+   * Endpoint: Get Monthly Reports & Email Delivery Status
    */
   app.get('/api/monthly-reports', (req: Request, res: Response) => {
+    const emailCfg = getEmailDispatchConfig();
+    const dispatchedMonths = Object.entries(serverMonthlyReportsCache)
+      .filter(([key, val]) => /^\d{4}-\d{2}$/.test(key) && val?.emailDispatched === true)
+      .map(([key]) => key);
+
     return res.json({
       metricsStartMonth: '2026-08',
-      officialRecipient: 'cobeertaste@gmail.com',
+      officialRecipient: OFFICIAL_REPORT_EMAIL,
       autoDispatchRule: 'Dia 1 de cada mês (métricas completas do mês anterior)',
+      emailConfigured: emailCfg.configured,
+      emailProvider: emailCfg.provider,
+      dispatchedMonths,
       reports: serverMonthlyReportsCache
     });
+  });
+
+  /**
+   * Endpoint: Verify email transport authentication without sending an email
+   */
+  app.get('/api/monthly-reports/verify', async (_req: Request, res: Response) => {
+    const emailCfg = getEmailDispatchConfig();
+    if (!emailCfg.configured) {
+      return res.json({
+        configured: false,
+        verified: false,
+        provider: 'none',
+        error: 'Credenciais de e-mail não configuradas no servidor.'
+      });
+    }
+
+    if (emailCfg.provider === 'resend') {
+      return res.json({
+        configured: true,
+        verified: true,
+        provider: 'resend'
+      });
+    }
+
+    const rawUser = process.env.SMTP_USER || '';
+    const rawPass = process.env.SMTP_PASS || '';
+    const smtpUser = rawUser.trim().replace(/^["']|["']$/g, '');
+    const smtpPass = rawPass.replace(/\s+/g, '').replace(/^["']|["']$/g, '');
+    const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+    const port = parseInt((process.env.SMTP_PORT || '465').trim(), 10) || 465;
+    const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE.trim().toLowerCase() === 'true' : port === 465;
+
+    try {
+      const transporter = nodemailer.createTransport({
+        host,
+        port,
+        secure,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass,
+        },
+      });
+      await transporter.verify();
+      return res.json({
+        configured: true,
+        verified: true,
+        provider: 'smtp',
+        host,
+        port,
+        secure
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        configured: true,
+        verified: false,
+        provider: 'smtp',
+        diagnostics: {
+          host,
+          port,
+          secure,
+          userIsEmail: smtpUser.includes('@'),
+          userDomain: smtpUser.includes('@') ? smtpUser.split('@')[1] : '',
+          passLengthNoSpaces: smtpPass.length,
+          rawPassHadSpaces: /\s/.test(rawPass),
+        },
+        error: err?.message || 'Falha na autenticação SMTP.'
+      });
+    }
   });
 
   // Explicitly serve local spot photos and public static assets

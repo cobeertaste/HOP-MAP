@@ -376,6 +376,11 @@ export interface MonthlyReport {
   generatedAt: string;
   status: 'generated' | 'sent' | 'scheduled';
   sentAt?: string;
+  emailDispatched?: boolean;
+  deliveryProvider?: 'resend' | 'smtp' | 'none';
+  deliveryMessageId?: string;
+  deliveryError?: string;
+  lastAttemptAt?: string;
   scheduledDispatchDate?: string; // e.g. "1 de Outubro de 2026"
   isCompletedMonth?: boolean;
   totalCheckins: number;

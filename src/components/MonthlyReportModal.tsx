@@ -15,6 +15,7 @@ import { Bar, MonthlyReport } from '../types';
 import { 
   generateMonthlyReport, 
   sendMonthlyReportEmail, 
+  getMonthlyReportEmailStatus,
   getCurrentMonthKey, 
   getMonthLabel, 
   getDispatchDateLabel,
@@ -62,6 +63,13 @@ export default function MonthlyReportModal({
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState<'checkins' | 'rewards' | 'views' | 'shares' | 'directions' | 'styles'>('checkins');
   const [sendSuccessMessage, setSendSuccessMessage] = useState<string | null>(null);
+  const [sendStatusType, setSendStatusType] = useState<'success' | 'warning' | 'error'>('success');
+  const [isSending, setIsSending] = useState(false);
+  const [emailConfigStatus, setEmailConfigStatus] = useState<{
+    emailConfigured: boolean;
+    emailProvider: 'resend' | 'smtp' | 'none';
+    dispatchedMonths: string[];
+  } | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [expandedSpotStyles, setExpandedSpotStyles] = useState<Record<string, boolean>>({});
   const [currentPage, setCurrentPage] = useState(1);
@@ -84,6 +92,7 @@ export default function MonthlyReportModal({
   useEffect(() => {
     if (isOpen && isAuthorizedAdmin) {
       loadReport(selectedMonth, true);
+      getMonthlyReportEmailStatus().then(setEmailConfigStatus).catch(() => {});
     }
   }, [isOpen, selectedMonth, allSpots, isAuthorizedAdmin]);
 
@@ -145,18 +154,45 @@ export default function MonthlyReportModal({
   };
 
   const handleSendReport = async () => {
-    if (!report) return;
+    if (!report || isSending) return;
+    setIsSending(true);
     try {
-      const res = await sendMonthlyReportEmail(report);
-      setSendSuccessMessage(
-        lang === 'PT' 
-          ? `✅ Relatório preparado para ${OFFICIAL_REPORT_EMAIL}! A abrir cliente de e-mail...` 
-          : `✅ Report ready for ${OFFICIAL_REPORT_EMAIL}! Opening email client...`
-      );
-      window.location.href = res.mailToUrl;
-      setTimeout(() => setSendSuccessMessage(null), 6000);
+      const res = await sendMonthlyReportEmail(report, { forceResend: true });
+      if (res.delivered) {
+        setSendStatusType('success');
+        setSendSuccessMessage(
+          lang === 'PT'
+            ? `✅ Relatório enviado por e-mail para ${OFFICIAL_REPORT_EMAIL}!`
+            : `✅ Report emailed successfully to ${OFFICIAL_REPORT_EMAIL}!`
+        );
+        getMonthlyReportEmailStatus().then(setEmailConfigStatus).catch(() => {});
+      } else if (!res.emailConfigured) {
+        setSendStatusType('warning');
+        setSendSuccessMessage(
+          lang === 'PT'
+            ? `⚠️ Envio automático pendente de configuração no servidor (RESEND_API_KEY ou SMTP_USER/SMTP_PASS). A abrir cliente de e-mail...`
+            : `⚠️ Server auto-email not configured yet (RESEND_API_KEY or SMTP_USER/SMTP_PASS). Opening email client...`
+        );
+        window.location.href = res.mailToUrl;
+      } else {
+        setSendStatusType('error');
+        setSendSuccessMessage(
+          lang === 'PT'
+            ? `❌ Falha ao enviar e-mail: ${res.error || 'erro desconhecido'}`
+            : `❌ Failed to send email: ${res.error || 'unknown error'}`
+        );
+      }
+      setTimeout(() => setSendSuccessMessage(null), 8000);
     } catch (e) {
       console.error('Error sending report:', e);
+      setSendStatusType('error');
+      setSendSuccessMessage(
+        lang === 'PT'
+          ? `❌ Erro ao enviar relatório para ${OFFICIAL_REPORT_EMAIL}.`
+          : `❌ Error sending report to ${OFFICIAL_REPORT_EMAIL}.`
+      );
+    } finally {
+      setIsSending(false);
     }
   };
 
@@ -356,11 +392,16 @@ export default function MonthlyReportModal({
 
             <button
               onClick={handleSendReport}
-              className="px-3 py-1.5 rounded-lg bg-[#F2A93B] hover:bg-[#e0982d] text-[#1B2036] text-[9.5px] font-black uppercase tracking-wider font-display flex items-center gap-1.5 shadow-sm transition cursor-pointer"
+              disabled={isSending || !report}
+              className="px-3 py-1.5 rounded-lg bg-[#F2A93B] hover:bg-[#e0982d] disabled:opacity-60 text-[#1B2036] text-[9.5px] font-black uppercase tracking-wider font-display flex items-center gap-1.5 shadow-sm transition cursor-pointer"
               id="btn-send-report-email"
             >
-              <Send className="w-3 h-3" />
-              <span>{lang === 'PT' ? 'Enviar p/ cobeertaste@gmail.com' : 'Send to cobeertaste@gmail.com'}</span>
+              <Send className={`w-3 h-3 ${isSending ? 'animate-pulse' : ''}`} />
+              <span>
+                {isSending
+                  ? (lang === 'PT' ? 'A enviar...' : 'Sending...')
+                  : (lang === 'PT' ? 'Enviar p/ cobeertaste@gmail.com' : 'Send to cobeertaste@gmail.com')}
+              </span>
             </button>
           </div>
         </div>
@@ -372,9 +413,17 @@ export default function MonthlyReportModal({
               <span>📅 Início:</span>
               <span>Agosto de 2026</span>
             </span>
-            <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 font-mono font-bold border border-blue-500/20 flex items-center gap-1">
+            <span className={`px-2 py-0.5 rounded font-mono font-bold border flex items-center gap-1 ${
+              emailConfigStatus?.emailConfigured
+                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                : 'bg-amber-500/10 text-amber-300 border-amber-500/25'
+            }`}>
               <span>✉️ Envio Automático:</span>
-              <span>Dia 1 do mês seguinte p/ {OFFICIAL_REPORT_EMAIL}</span>
+              <span>
+                {emailConfigStatus?.emailConfigured
+                  ? `Ativo (${emailConfigStatus.emailProvider}) p/ ${OFFICIAL_REPORT_EMAIL}`
+                  : `Falta configurar SMTP/Resend no servidor`}
+              </span>
             </span>
           </div>
           <div className="text-neutral-300 font-mono text-[9.5px]">
@@ -382,9 +431,13 @@ export default function MonthlyReportModal({
               <span className="text-amber-400 font-bold">
                 ⏳ {getMonthLabel(selectedMonth)} (em curso) ➔ Envio agendado para {getDispatchDateLabel(selectedMonth)}
               </span>
-            ) : (
+            ) : emailConfigStatus?.dispatchedMonths?.includes(selectedMonth) ? (
               <span className="text-emerald-400 font-bold">
-                ✅ {getMonthLabel(selectedMonth)} (mês completo) ➔ Envio agendado/efetuado: {getDispatchDateLabel(selectedMonth)}
+                ✅ {getMonthLabel(selectedMonth)} (mês completo) ➔ E-mail enviado
+              </span>
+            ) : (
+              <span className="text-amber-300 font-bold">
+                ⏳ {getMonthLabel(selectedMonth)} (mês completo) ➔ Envio pendente ({getDispatchDateLabel(selectedMonth)})
               </span>
             )}
           </div>
@@ -447,7 +500,13 @@ export default function MonthlyReportModal({
 
         {/* Feedback banner */}
         {sendSuccessMessage && (
-          <div className="px-3 py-1.5 bg-emerald-500/20 border-b border-emerald-500/40 text-emerald-300 text-xs font-bold text-center">
+          <div className={`px-3 py-1.5 border-b text-xs font-bold text-center ${
+            sendStatusType === 'success'
+              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+              : sendStatusType === 'warning'
+              ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+              : 'bg-rose-500/20 border-rose-500/40 text-rose-200'
+          }`}>
             {sendSuccessMessage}
           </div>
         )}
