@@ -496,9 +496,7 @@ export function SpecialEventsBanner({ event, lang, darkMode }: SpecialEventsBann
 
           <div className="text-center min-w-0 flex-1">
             <div className="flex items-center justify-center gap-2 text-[10px] font-bold tracking-wider text-[#FFD166] uppercase mb-0.5">
-              <span>1 – 25 Dez</span>
-              <span aria-hidden="true">·</span>
-              <span>Boas Festas</span>
+              <span>Cobeer Taste</span>
             </div>
             <h2 
               className="text-xs sm:text-sm font-black font-press-start tracking-wider text-[#FFD166] drop-shadow-md whitespace-normal leading-relaxed"
@@ -506,11 +504,6 @@ export function SpecialEventsBanner({ event, lang, darkMode }: SpecialEventsBann
             >
               {title}
             </h2>
-            {subtitle && (
-              <p className="text-[10px] sm:text-xs text-[#E4F0E9] font-medium mt-0.5 tracking-wide">
-                {subtitle}
-              </p>
-            )}
           </div>
 
           <div className="flex items-center space-x-2 shrink-0">

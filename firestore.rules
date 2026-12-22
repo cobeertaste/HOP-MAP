@@ -27,6 +27,7 @@ service cloud.firestore {
         (request.auth.token.email.lower() == 'paula.c.prata@gmail.com' && (spotId == 'beer-cascais-cascais' || spotId == 'beer-cascais')) ||
         (request.auth.token.email.lower() == 'hello@azoresbrewingcompany.com' && (spotId == 'azores-brewing' || spotId == 'azores-brewing-company-acores')) ||
         (request.auth.token.email.lower() == 'conversas.moderadas@gmail.com' && (spotId == 'mal-amado-braga' || spotId == 'mal-amado')) ||
+        (request.auth.token.email.lower() == 'mediamanager@quintadossantos.com' && (spotId == 'dos-santos-craft-beer-taproom-lagoa' || spotId == 'dos-santos-lagoa')) ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) 
           && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.ownedSpotId == spotId 
           && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.ownerClaimApproved == true)

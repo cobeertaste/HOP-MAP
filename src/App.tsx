@@ -3231,7 +3231,7 @@ export default function App() {
             if (data.ownerClaimSpotId) savedOwnerClaimSpotId = data.ownerClaimSpotId;
             if (data.ownerClaimSpotName) savedOwnerClaimSpotName = data.ownerClaimSpotName;
 
-            // Enforce verified owner mapping (e.g. ricardo@marrafa.pt -> Marrafa (Jesufrei))
+            // Enforce verified owner mapping (e.g. mediamanager@quintadossantos.com -> Dos Santos Craft Beer - Taproom (Lagoa))
             if (verifiedOwnerConfig) {
               savedRole = 'owner';
               savedIsOwner = true;
@@ -3240,10 +3240,23 @@ export default function App() {
               savedOwnerClaimPending = false;
               savedOwnerClaimSpotId = verifiedOwnerConfig.spotId;
               savedOwnerClaimSpotName = verifiedOwnerConfig.spotName;
+              if (!savedUsername && verifiedOwnerConfig.username) {
+                savedUsername = verifiedOwnerConfig.username;
+              }
 
-              // Ensure the Firestore user document is updated with owner privileges
-              if (!data.isOwner || data.ownedSpotId !== verifiedOwnerConfig.spotId) {
-                updateDoc(userDocRef, {
+              // Ensure the Firestore user document under firebaseUser.uid is created/updated with owner privileges
+              if (
+                userDocSnap.id !== firebaseUser.uid ||
+                data.role !== 'owner' ||
+                !data.isOwner ||
+                data.ownedSpotId !== verifiedOwnerConfig.spotId ||
+                !data.ownerClaimApproved ||
+                data.ownerClaimPending
+              ) {
+                setDoc(userDocRef, {
+                  uid: firebaseUser.uid,
+                  email: userCleanEmail || firebaseUser.email || '',
+                  username: savedUsername || verifiedOwnerConfig.username || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'utilizador',
                   role: 'owner',
                   isOwner: true,
                   ownedSpotId: verifiedOwnerConfig.spotId,
@@ -3251,7 +3264,7 @@ export default function App() {
                   ownerClaimPending: false,
                   ownerClaimSpotId: verifiedOwnerConfig.spotId,
                   ownerClaimSpotName: verifiedOwnerConfig.spotName
-                }).catch(e => console.warn('Notice updating verified owner in user document:', e));
+                }, { merge: true }).catch(e => console.warn('Notice updating verified owner in user document:', e));
               }
             }
 
@@ -3439,7 +3452,7 @@ export default function App() {
           ...prev,
           id: firebaseUser.uid,
           email: firebaseUser.email || 'e-mail',
-          username: isCobeerAccount ? 'Cobeer Taste' : (savedUsername || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'utilizador'),
+          username: isCobeerAccount ? 'Cobeer Taste' : (savedUsername || verifiedOwnerConfig?.username || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'utilizador'),
           points: isCobeerAccount ? 0 : savedPoints,
           favorites: savedFavorites,
           friends: savedFriends,
@@ -5811,7 +5824,7 @@ export default function App() {
                 isAdmin={isAdmin}
                 onOpenAdminReport={() => setIsMonthlyReportOpen(true)}
                 onOpenAdminClaims={() => setIsAdminOwnerClaimsModalOpen(true)}
-                isOwner={user.isOwner && !!user.ownedSpotId}
+                isOwner={(user.isOwner && !!user.ownedSpotId) || Boolean(user.email && getVerifiedOwnerConfig(user.email))}
                 onOpenOwnerMetrics={() => {
                   playPacmanSound();
                   setActiveTab('profile');
@@ -6252,8 +6265,8 @@ export default function App() {
                           console.warn('Notice creating user profile in Firestore:', uerr);
                         }
 
-                        // Submit claim in owner_claims collection if owner checkbox was checked
-                        if (isOwnerRegister && selectedOwnerSpotId) {
+                        // Submit claim in owner_claims collection if owner checkbox was checked (and not already pre-verified)
+                        if (!verifiedOwnerConfig && isOwnerRegister && selectedOwnerSpotId) {
                           try {
                             await submitOwnerClaim(
                               uid,
@@ -7828,7 +7841,10 @@ export default function App() {
 
             {/* VIEW E: USER PROFILE & NOTIFICATION SIMULATOR */}
             {activeTab === 'profile' && (() => {
-              const ownedSpot = (user.isOwner && user.ownedSpotId) ? findSpotByOwnerSpotId(bars, user.ownedSpotId) : undefined;
+              const verifiedEmailOwnerCfg = user.email ? getVerifiedOwnerConfig(user.email) : null;
+              const effectiveOwnedSpotId = verifiedEmailOwnerCfg?.spotId || user.ownedSpotId;
+              const effectiveIsOwner = Boolean(verifiedEmailOwnerCfg) || user.isOwner;
+              const ownedSpot = (effectiveIsOwner && effectiveOwnedSpotId) ? findSpotByOwnerSpotId(bars, effectiveOwnedSpotId) : undefined;
               return (
               <motion.div 
                 key="profile-tab"
@@ -7838,7 +7854,7 @@ export default function App() {
                 className="p-4 space-y-4 font-sans"
               >
                 {/* Sub-tab switcher for verified venue owner */}
-                {user.isOwner && user.ownedSpotId && (
+                {effectiveIsOwner && effectiveOwnedSpotId && ownedSpot && (
                   <div className="flex items-center p-1 bg-[#EFE6CC] rounded-2xl border-2 border-zinc-700 shadow-xs mb-1">
                     <button
                       type="button"
@@ -7870,7 +7886,7 @@ export default function App() {
                 )}
 
                 {/* OWNER METRICS DASHBOARD VIEW (If Owner and sub-tab selected) */}
-                {profileSubTab === 'owner_metrics' && user.isOwner && user.ownedSpotId && ownedSpot ? (
+                {profileSubTab === 'owner_metrics' && effectiveIsOwner && effectiveOwnedSpotId && ownedSpot ? (
                   <OwnerMetricsDashboard
                     spot={ownedSpot}
                     user={user}
@@ -7902,7 +7918,7 @@ export default function App() {
                     )}
 
                     {/* Verified Owner Quick Card */}
-                    {user.isOwner && user.ownedSpotId && ownedSpot && (
+                    {effectiveIsOwner && effectiveOwnedSpotId && ownedSpot && (
                       <div className="p-3.5 rounded-2xl border-2 border-zinc-700 bg-amber-500/15 text-zinc-900 shadow-xs flex items-center justify-between gap-3 text-left animate-fade-in">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div className="p-2 rounded-xl bg-amber-500/20 border border-zinc-700 text-amber-800 shrink-0">

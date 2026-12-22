@@ -84,6 +84,11 @@ export const VERIFIED_OWNER_MAPPINGS: Record<string, { spotId: string; spotName:
     spotId: 'mal-amado-braga',
     spotName: 'Mal Amado (Braga)',
     username: 'Mal_Amado'
+  },
+  'mediamanager@quintadossantos.com': {
+    spotId: 'dos-santos-craft-beer-taproom-lagoa',
+    spotName: 'Dos Santos Craft Beer - Taproom (Lagoa)',
+    username: 'Dos Santos Craft Beer'
   }
 };
 
@@ -101,9 +106,9 @@ export function isOwnerAuthorizedForSpot(
     return true;
   }
 
-  // Also check verified owner config by email directly to guarantee immediate authorization
+  // Also check verified owner config by email directly to guarantee immediate, exclusive authorization
   const emailConfig = user.email ? getVerifiedOwnerConfig(user.email) : null;
-  const effectiveOwnedSpotId = user.ownedSpotId || emailConfig?.spotId;
+  const effectiveOwnedSpotId = emailConfig?.spotId || user.ownedSpotId;
   const effectiveIsOwner = user.isOwner || Boolean(emailConfig);
 
   if (!effectiveIsOwner || !effectiveOwnedSpotId) {
@@ -132,7 +137,9 @@ export function isOwnerAuthorizedForSpot(
     'azores-brewing': ['azores-brewing', 'azores-brewing-company-acores', 'azores-brewing-acores'],
     'azores-brewing-company-acores': ['azores-brewing', 'azores-brewing-company-acores', 'azores-brewing-acores'],
     'mal-amado-braga': ['mal-amado-braga', 'mal-amado'],
-    'mal-amado': ['mal-amado-braga', 'mal-amado']
+    'mal-amado': ['mal-amado-braga', 'mal-amado'],
+    'dos-santos-craft-beer-taproom-lagoa': ['dos-santos-craft-beer-taproom-lagoa', 'dos-santos-lagoa', 'dos-santos-craft-beer-taproom'],
+    'dos-santos-lagoa': ['dos-santos-craft-beer-taproom-lagoa', 'dos-santos-lagoa', 'dos-santos-craft-beer-taproom']
   };
 
   const aliases = spotAliases[effectiveOwnedSpotId];
@@ -179,7 +186,10 @@ export function findSpotByOwnerSpotId(bars: Bar[], ownedSpotId?: string): Bar | 
     'azores-brewing': 'azores-brewing',
     'azores-brewing-company-acores': 'azores-brewing',
     'mal-amado-braga': 'mal-amado-braga',
-    'mal-amado': 'mal-amado-braga'
+    'mal-amado': 'mal-amado-braga',
+    'dos-santos-craft-beer-taproom-lagoa': 'dos-santos-craft-beer-taproom-lagoa',
+    'dos-santos-lagoa': 'dos-santos-craft-beer-taproom-lagoa',
+    'dos-santos-craft-beer-taproom': 'dos-santos-craft-beer-taproom-lagoa'
   };
 
   const targetId = aliasMap[ownedSpotId];
@@ -857,6 +867,10 @@ export async function compileOwnerSpotMonthlyMetrics(
   } else if (spotId === 'beer-cascais-cascais' || spotId === 'beer-cascais') {
     candidateSpotIds.add('beer-cascais-cascais');
     candidateSpotIds.add('beer-cascais');
+  } else if (spotId === 'dos-santos-craft-beer-taproom-lagoa' || spotId === 'dos-santos-lagoa' || spotId === 'dos-santos-craft-beer-taproom') {
+    candidateSpotIds.add('dos-santos-craft-beer-taproom-lagoa');
+    candidateSpotIds.add('dos-santos-lagoa');
+    candidateSpotIds.add('dos-santos-craft-beer-taproom');
   }
   const spotIdList = Array.from(candidateSpotIds);
 
